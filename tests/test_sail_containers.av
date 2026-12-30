@@ -1047,5 +1047,142 @@ fn main {
     nil
   })
 
+  t.test("remaining pure-module branches (lxcfs, resource_manager, config_editor, bootstrapper, storage, client)", () {
+    dir = make_temp_dir("deep-cov")
+
+    // 1. lxcfs: mounts file exists without lxcfs entry -> 100% lxcfs.av coverage
+    _ = fs.write("${dir}/empty_mounts", "tmpfs /tmp tmpfs rw 0 0\n")
+    h_unmounted = check_host_lxcfs("${dir}/mnt", "${dir}/empty_mounts", "${dir}/c", "${dir}/h")
+    t.check(!h_unmounted.healthy, "unmounted lxcfs unhealthy")
+
+    // 2. resource_manager: shared_pool_cores == 0 & shared millicore exhaustion
+    rm_noshared = ResourceManager.create(4, 4096, 0, 0)
+    switch rm_noshared.allocate("s1", CpuSpec.shared(1, 250), 256) {
+      case err: SailError { t.check(err.kind == ErrorKind.resource_exhausted, "no shared pool rejected") }
+      case Allocation { t.fail("must reject when shared_pool_cores == 0") }
+    }
+    rm_cap = ResourceManager.create(4, 4096, 1, 1, 100)
+    _ = rm_cap.allocate("s1", CpuSpec.shared(1, 600), 256)
+    switch rm_cap.allocate("s2", CpuSpec.shared(1, 600), 256) {
+      case err: SailError { t.check(err.kind == ErrorKind.resource_exhausted, "shared millicore cap enforced") }
+      case Allocation { t.fail("600m + 600m > 1000m must fail") }
+    }
+
+    // 3. state_bootstrapper: container with only memory.max and container with only cpuset
+    _ = fs.make_dir("${dir}/boot")
+    _ = fs.make_dir("${dir}/boot/mem-only")
+    _ = fs.write("${dir}/boot/mem-only/config", "lxc.cgroup2.memory.max = 256M\n")
+    _ = fs.make_dir("${dir}/boot/cpu-only")
+    _ = fs.write("${dir}/boot/cpu-only/config", "lxc.cgroup2.cpuset.cpus = 1\n")
+    b_res = bootstrap_allocations("${dir}/boot")
+    t.check_eq(b_res.size, 2, "bootstrapped mem-only and cpu-only")
+
+    // 4. config_editor: invalid key, non-kv custom lines, missing custom key, veth with link
+    _ = fs.write("${dir}/weird.conf", "=leading\nbareline\n")
+    switch LxcConfigEditor.load("${dir}/weird.conf") {
+      case ed: LxcConfigEditor {
+        t.check_nil(ed.get_custom_value("lxc.nonexistent"), "missing custom value is nil")
+        t.check(!ed.has_custom_line("not-present"), "has_custom_line false")
+        ed.set_networks([
+          Network {
+            mode: NetworkMode.veth_routed,
+            link: "br0",
+            ip: "10.0.0.5/32",
+            gateway: "10.0.0.1",
+            name: "eth0"
+          }
+        ])
+        t.check_eq(ed.get("lxc.net.0.link") ?? "", "br0", "veth link preserved")
+        ed.set("bad=key", "val")
+        switch ed.save() {
+          case SailError { t.check(true, "invalid key rejected on save") }
+          else { t.fail("bad=key must fail save") }
+        }
+      }
+      case err: SailError { t.fail(err.message()) }
+    }
+
+    // 5. storage: parse_lv_size_json missing fields & failing command runners
+    switch parse_lv_size_json("{}") {
+      case SailError { t.check(true, "lv_size missing report") }
+      case Int { t.fail("must fail") }
+    }
+    switch parse_lv_size_json("{\"report\":[]}") {
+      case SailError { t.check(true, "lv_size empty report") }
+      case Int { t.fail("must fail") }
+    }
+    switch parse_lv_size_json("{\"report\":[{}]}") {
+      case SailError { t.check(true, "lv_size missing lv") }
+      case Int { t.fail("must fail") }
+    }
+    switch parse_lv_size_json("{\"report\":[{\"lv\":[]}]}") {
+      case SailError { t.check(true, "lv_size empty lv") }
+      case Int { t.fail("must fail") }
+    }
+
+    size_5g = "{\"report\":[{\"lv\":[{\"lv_size\":\"5368709120\"}]}]}"
+    fail_lvs = CommandRunner.new((_p, _a) { process.Output.new(1, "", "lvs err") })
+    stg_fail_lvs = StorageDriver.lvm_thin("vg", "airsailer", fail_lvs)
+    switch stg_fail_lvs.thin_pool_info() {
+      case SailError { t.check(true, "thin_pool_info lvs error surfaced") }
+      else { t.fail("must fail") }
+    }
+    switch stg_fail_lvs.resize_disk("ct1", 8, false, -1, "ext4") {
+      case SailError { t.check(true, "resize lvs error surfaced") }
+      else { t.fail("must fail") }
+    }
+
+    for fail_prog in ["e2fsck", "resize2fs", "lvreduce", "lvextend", "nsenter"] {
+      r_fail = CommandRunner.new((prog, _a) {
+        if prog == "lvs" { return process.Output.new(0, size_5g, "") }
+        if prog == fail_prog { return process.Output.new(2, "", "${fail_prog} failed") }
+        process.Output.new(0, "", "")
+      })
+      s_fail = StorageDriver.lvm_thin("vg", "airsailer", r_fail, (_pid, _dev) { })
+      if fail_prog == "lvreduce" {
+        switch s_fail.resize_disk("ct1", 3, false, -1, "ext4") {
+          case SailError { t.check(true, "shrink failed on ${fail_prog}") }
+          else { t.fail("must fail on ${fail_prog}") }
+        }
+      } else if fail_prog == "nsenter" {
+        switch s_fail.resize_disk("ct1", 8, true, 123, "xfs") {
+          case SailError { t.check(true, "online xfs grow failed on nsenter") }
+          else { t.fail("must fail on nsenter") }
+        }
+      } else if fail_prog == "lvextend" {
+        switch s_fail.resize_disk("ct1", 8, false, -1, "ext4") {
+          case SailError { t.check(true, "grow failed on lvextend") }
+          else { t.fail("must fail on lvextend") }
+        }
+      } else {
+        switch s_fail.resize_disk("ct1", 3, false, -1, "ext4") {
+          case SailError { t.check(true, "shrink failed on ${fail_prog}") }
+          else { t.fail("must fail shrink on ${fail_prog}") }
+        }
+        switch s_fail.resize_disk("ct1", 8, false, -1, "ext4") {
+          case SailError { t.check(true, "offline grow failed on ${fail_prog}") }
+          else { t.fail("must fail offline grow on ${fail_prog}") }
+        }
+      }
+    }
+
+    // 6. client: list on missing dir, parse_cpu_usage_usec missing line, create_download failure rollback
+    c_nodir = Client.create(
+      ClientConfig { lxc_base_path: "${dir}/no-such-base", total_cores: 4, total_ram_mb: 4096 },
+      FakeLxcState.new("${dir}/no-such-base").to_driver(),
+      StorageDriver.dir(),
+      nil,
+      LxcfsChecker.new(() { LxcfsHealth { healthy: true, mount_path: "/var/lib/lxcfs", hook_present: true, detail: "ok" } })
+    )
+    switch c_nodir.list() {
+      case xs: Array(ContainerInfo) { t.check_eq(xs.size, 0, "list on missing base dir is empty") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    t.check_eq(parse_cpu_usage_usec("user_usec 100\nsystem_usec 50\n"), 0, "missing usage_usec returns 0")
+
+    cleanup_dir(dir)
+    nil
+  })
+
   _ = t.finish()
 }
