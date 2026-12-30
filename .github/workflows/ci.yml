@@ -26,7 +26,7 @@ jobs:
   test-and-coverage:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Avant
         run: |
@@ -74,7 +74,7 @@ jobs:
       - name: Upload unit coverage to Codecov (soft)
         if: always() && hashFiles('coverage/unit.lcov') != ''
         continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/unit.lcov
@@ -85,7 +85,7 @@ jobs:
       - name: Upload C shim coverage to Codecov (soft)
         if: always() && hashFiles('avant_lxc_shim.c.gcov') != ''
         continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: avant_lxc_shim.c.gcov
@@ -96,7 +96,7 @@ jobs:
       - name: Upload unit test analytics to Codecov (soft)
         if: always() && hashFiles('junit-unit.xml') != ''
         continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: junit-unit.xml
@@ -106,7 +106,7 @@ jobs:
           disable_search: true
 
       - name: Upload coverage artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sail-containers-coverage
           path: |
@@ -119,7 +119,7 @@ jobs:
   mutation-testing:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Avant
         run: |
@@ -140,7 +140,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload mutation testing report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sail-containers-mutation-report
           path: /tmp/mutation-report.txt
