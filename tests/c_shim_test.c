@@ -19,6 +19,19 @@ extern int32_t avant_lxc_validate_name(const char *name);
 extern int64_t avant_lxc_open(const char *name, const char *lxcpath);
 extern void avant_lxc_close(int64_t handle);
 extern int32_t avant_lxc_is_defined(int64_t handle);
+extern const char *avant_lxc_state(int64_t handle);
+extern int32_t avant_lxc_is_running(int64_t handle);
+extern int64_t avant_lxc_init_pid(int64_t handle);
+extern int32_t avant_lxc_start(int64_t handle);
+extern int32_t avant_lxc_stop(int64_t handle);
+extern int32_t avant_lxc_shutdown(int64_t handle, int32_t timeout_sec);
+extern int32_t avant_lxc_reboot(int64_t handle, int32_t timeout_sec);
+extern int32_t avant_lxc_destroy(int64_t handle, int32_t with_snapshots);
+extern char *avant_lxc_get_cgroup_item(int64_t handle, const char *subsys);
+extern int32_t avant_lxc_set_cgroup_item(int64_t handle, const char *subsys, const char *value);
+extern int32_t avant_lxc_create_download(int64_t handle, const char *dist, const char *release, const char *arch, const char *bdevtype, const char *vg, const char *thinpool, const char *fstype, uint64_t fssize_bytes);
+extern int32_t avant_lxc_clone(int64_t handle, const char *newname, const char *lxcpath, const char *bdevtype, uint64_t newsize_bytes, int32_t snapshot);
+extern int32_t avant_lxc_attach_exec(int64_t handle, const char *program, const char *argv_nul, int32_t argv_nul_len, int32_t argc);
 extern int32_t avant_lxc_ext4_online_resize(int64_t init_pid, const char *lv_path);
 extern int32_t avant_lxc_atomic_write_file(const char *path, const char *data, int64_t len, int32_t mode);
 extern int32_t avant_lxc_host_cpu_count(void);
@@ -47,11 +60,27 @@ int main(void) {
     assert(avant_lxc_validate_name("a/b") == 0);
     assert(avant_lxc_validate_name("a b") == 0);
 
-    /* 2. Invalid/closed handle safety */
+    /* 2. Invalid/closed handle safety across all handle-taking entrypoints */
     assert(avant_lxc_is_defined(0) == -1);
     assert(avant_lxc_is_defined(-1) == -1);
     assert(avant_lxc_is_defined(12345) == -1);
+    assert(avant_lxc_state(0) == NULL);
+    assert(avant_lxc_is_running(0) == -1);
+    assert(avant_lxc_init_pid(0) == -1);
+    assert(avant_lxc_start(0) == -1);
+    assert(avant_lxc_stop(0) == -1);
+    assert(avant_lxc_shutdown(0, 5) == -1);
+    assert(avant_lxc_reboot(0, 5) == -1);
+    assert(avant_lxc_destroy(0, 1) == -1);
+    assert(avant_lxc_get_cgroup_item(0, "memory.current") == NULL);
+    assert(avant_lxc_set_cgroup_item(0, "memory.max", "512M") == -1);
+    assert(avant_lxc_create_download(0, "debian", "trixie", "amd64", "dir", "", "", "ext4", 0) == -1);
+    assert(avant_lxc_clone(0, "dest", "/var/lib/lxc", "dir", 0, 0) == -1);
+    assert(avant_lxc_clone(0, "../evil", "/var/lib/lxc", "dir", 0, 0) == -1);
+    assert(avant_lxc_attach_exec(0, "/bin/true", "/bin/true\0", 10, 1) == -1);
+    assert(avant_lxc_attach_exec(0, NULL, NULL, 0, 0) == -1);
     assert(strlen(avant_lxc_last_err()) > 0);
+    avant_lxc_str_free(NULL);
     avant_lxc_close(0);
     avant_lxc_close(12345);
 
@@ -62,9 +91,15 @@ int main(void) {
     /* 4. Online resize validation */
     assert(avant_lxc_ext4_online_resize(0, "/dev/vg/test") == -1);
     assert(avant_lxc_ext4_online_resize(1, "/dev/vg/test") == -1);
+    assert(avant_lxc_ext4_online_resize(999999, NULL) == -1);
     assert(avant_lxc_ext4_online_resize(999999, "relative/path") == -1);
+    assert(avant_lxc_ext4_online_resize(999999, "/dev/vg/does-not-exist-999") == -1);
 
-    /* 5. Atomic file write */
+    /* 5. Atomic file write (happy path + error paths) */
+    assert(avant_lxc_atomic_write_file(NULL, "x", 1, 0644) == -1);
+    assert(avant_lxc_atomic_write_file("/tmp/x", NULL, 1, 0644) == -1);
+    assert(avant_lxc_atomic_write_file("/tmp/x", "x", -1, 0644) == -1);
+    assert(avant_lxc_atomic_write_file("/no-such-dir-99999/config", "x", 1, 0644) == -1);
     char dir_tmpl[] = "/tmp/sail-shim-test-XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     assert(dir != NULL);

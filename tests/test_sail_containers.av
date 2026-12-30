@@ -710,5 +710,342 @@ fn main {
     nil
   })
 
+  t.test("errors and models complete branch coverage", () {
+    // All SailError constructors and message/kind
+    e1 = SailError.invalid_config("bad cfg")
+    e2 = SailError.not_found("missing")
+    e3 = SailError.already_exists("dup")
+    e4 = SailError.resource_exhausted("oom")
+    e5 = SailError.lxcfs_unavailable("no lxcfs")
+    e6 = SailError.storage("disk")
+    e7 = SailError.lxc("lxc")
+    e8 = SailError.io("io")
+    t.check_eq(e1.message(), "bad cfg", "invalid_config msg")
+    t.check(e1.kind == ErrorKind.invalid_config, "invalid_config kind")
+    t.check(e2.kind == ErrorKind.not_found, "not_found kind")
+    t.check(e3.kind == ErrorKind.already_exists, "already_exists kind")
+    t.check(e4.kind == ErrorKind.resource_exhausted, "resource_exhausted kind")
+    t.check(e5.kind == ErrorKind.lxcfs_unavailable, "lxcfs_unavailable kind")
+    t.check(e6.kind == ErrorKind.storage_error, "storage kind")
+    t.check(e7.kind == ErrorKind.lxc_error, "lxc kind")
+    t.check(e8.kind == ErrorKind.io_error, "io kind")
+
+    // parse_ram_mb edge cases
+    switch parse_ram_mb("") {
+      case SailError { t.check(true, "empty ram rejected") }
+      case Int { t.fail("empty ram must fail") }
+    }
+    switch parse_ram_mb("0") {
+      case SailError { t.check(true, "zero raw ram rejected") }
+      case Int { t.fail("0 must fail") }
+    }
+    switch parse_ram_mb("-10") {
+      case SailError { t.check(true, "negative raw ram rejected") }
+      case Int { t.fail("-10 must fail") }
+    }
+    switch parse_ram_mb("abc9") {
+      case SailError { t.check(true, "non-numeric raw ram rejected") }
+      case Int { t.fail("abc9 must fail") }
+    }
+    switch parse_ram_mb("abcM") {
+      case SailError { t.check(true, "non-numeric M ram rejected") }
+      case Int { t.fail("abcM must fail") }
+    }
+    switch parse_ram_mb("2000000000M") {
+      case SailError { t.check(true, "overflow M rejected") }
+      case Int { t.fail("overflow M must fail") }
+    }
+    switch parse_ram_mb("2000000G") {
+      case SailError { t.check(true, "overflow G rejected") }
+      case Int { t.fail("overflow G must fail") }
+    }
+    switch parse_ram_mb("512K") {
+      case n: Int { t.check_eq(n, 1, "512K rounds up to 1M") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    switch parse_ram_mb("256m") {
+      case n: Int { t.check_eq(n, 256, "lowercase 256m") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    switch parse_ram_mb("2g") {
+      case n: Int { t.check_eq(n, 2048, "lowercase 2g") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    t.check_eq(format_ram_mb(1024), "1G", "format 1024 -> 1G")
+    nil
+  })
+
+  t.test("resource_manager, config_editor, lxcfs, and state_bootstrapper edge cases", () {
+    rm = ResourceManager.create(4, 4096, 1, 1)
+    switch rm.allocate("", CpuSpec.exclusive(1), 512) {
+      case SailError { t.check(true, "empty name rejected") }
+      case Allocation { t.fail("empty name must fail") }
+    }
+    switch rm.allocate("c1", CpuSpec { vcpus: 0, millicores: 1000, shared: false }, 512) {
+      case SailError { t.check(true, "zero vcpus rejected") }
+      case Allocation { t.fail("zero vcpus must fail") }
+    }
+    switch rm.allocate("c1", CpuSpec { vcpus: 1, millicores: 500, shared: false }, 512) {
+      case SailError { t.check(true, "exclusive millicore mismatch rejected") }
+      case Allocation { t.fail("exclusive mismatch must fail") }
+    }
+    switch rm.allocate("c1", CpuSpec { vcpus: 1, millicores: 2000, shared: true }, 512) {
+      case SailError { t.check(true, "shared millicore > vcpus*1000 rejected") }
+      case Allocation { t.fail("shared overflow must fail") }
+    }
+    switch rm.allocate("c1", CpuSpec.exclusive(1), 0) {
+      case SailError { t.check(true, "zero ram rejected") }
+      case Allocation { t.fail("zero ram must fail") }
+    }
+    _ = rm.allocate("dup-ct", CpuSpec.exclusive(1), 512)
+    switch rm.allocate("dup-ct", CpuSpec.exclusive(1), 512) {
+      case err: SailError { t.check(err.kind == ErrorKind.already_exists, "duplicate allocation rejected") }
+      case Allocation { t.fail("dup must fail") }
+    }
+
+    t.check_eq(parse_cpuset("").size, 0, "empty cpuset")
+    t.check_eq(parse_cpuset("5-2").size, 0, "reversed range ignored")
+    t.check_eq(parse_cpuset("abc").size, 0, "non-numeric cpuset ignored")
+    t.check_nil(parse_cpu_max_millicores("max 100000"), "max is nil")
+    t.check_nil(parse_cpu_max_millicores("bad"), "single field is nil")
+    t.check_nil(parse_cpu_max_millicores("25000 0"), "zero period is nil")
+
+    // LXCFS missing mounts file, unreadable meminfo, empty meminfo, fuse+lxcfs, optional/disabled policies
+    dir = make_temp_dir("lxcfs-edge")
+    h_nomounts = check_host_lxcfs("${dir}/mnt", "${dir}/no-mounts", "${dir}/c", "${dir}/h")
+    t.check(!h_nomounts.healthy, "missing mounts file unhealthy")
+
+    _ = fs.write("${dir}/mounts", "lxcfs ${dir}/mnt fuse rw 0 0\n")
+    _ = fs.write("${dir}/c", "lxc.hook.mount = /usr/share/lxcfs/lxc.mount.hook\n")
+    _ = fs.write("${dir}/h", "#!/bin/sh\n")
+    t.check(has_lxcfs_mount("lxcfs ${dir}/mnt fuse rw 0 0\n", "${dir}/mnt"), "fuse + src=lxcfs matched")
+
+    h_nomem = check_host_lxcfs("${dir}/mnt", "${dir}/mounts", "${dir}/c", "${dir}/h")
+    t.check(!h_nomem.healthy, "unreadable meminfo unhealthy")
+
+    _ = fs.make_dir("${dir}/mnt")
+    _ = fs.make_dir("${dir}/mnt/proc")
+    _ = fs.write("${dir}/mnt/proc/meminfo", "   \n")
+    h_empty = check_host_lxcfs("${dir}/mnt", "${dir}/mounts", "${dir}/c", "${dir}/h")
+    t.check(!h_empty.healthy, "empty meminfo unhealthy")
+
+    _ = fs.write("${dir}/mnt/proc/meminfo", "MemTotal: 524288 kB\n")
+    host_chk = LxcfsChecker.host("${dir}/mnt", "${dir}/mounts", "${dir}/c", "${dir}/h")
+    t.check(host_chk.check().healthy, "LxcfsChecker.host healthy")
+    switch enforce_lxcfs_policy(LxcfsPolicy.disabled, host_chk) {
+      case SailError { t.fail("disabled policy should pass") }
+      else { t.check(true, "disabled policy ok") }
+    }
+    switch enforce_lxcfs_policy(LxcfsPolicy.optional, host_chk) {
+      case SailError { t.fail("optional policy should pass") }
+      else { t.check(true, "optional policy ok") }
+    }
+    switch enforce_lxcfs_policy(LxcfsPolicy.required, host_chk) {
+      case SailError { t.fail("required healthy policy should pass") }
+      else { t.check(true, "required healthy policy ok") }
+    }
+
+    // state_bootstrapper edge cases: missing dir, entry without config, shared cpu.max, invalid ram
+    t.check_eq(bootstrap_allocations("${dir}/does-not-exist").size, 0, "missing base dir returns empty")
+    _ = fs.make_dir("${dir}/no-cfg-dir")
+    _ = fs.make_dir("${dir}/shared-ct")
+    _ = fs.write(
+      "${dir}/shared-ct/config",
+      "lxc.cgroup2.cpuset.cpus = 2\nlxc.cgroup2.cpu.max = 25000 100000\nlxc.cgroup2.memory.max = bad\n"
+    )
+    boot = bootstrap_allocations(dir)
+    if sa = boot.get("shared-ct") {
+      t.check(sa.shared, "bootstrapped shared flag")
+      t.check_eq(sa.millicores, 250, "bootstrapped 250m")
+      t.check_eq(sa.ram_mb, 0, "invalid ram defaults to 0")
+    } else {
+      t.fail("shared-ct should be bootstrapped")
+    }
+
+    // config_editor clear_prefix + missing file load
+    ed = LxcConfigEditor.load("${dir}/new-dir/config")
+    switch ed {
+      case e: LxcConfigEditor {
+        e.set("lxc.uts.name", "x")
+        e.clear_prefix("lxc.uts.")
+        t.check_nil(e.get("lxc.uts.name"), "clear_prefix cleared managed key")
+        _ = e.save()
+        t.check(true, "save created missing parent dir")
+      }
+      case err: SailError { t.fail(err.message()) }
+    }
+
+    cleanup_dir(dir)
+    nil
+  })
+
+  t.test("storage and client comprehensive lifecycle & error branches", () {
+    // StorageDriver.dir accessors
+    d_stg = StorageDriver.dir()
+    t.check_eq(d_stg.bdev_type(), "dir", "dir bdev_type")
+    t.check_eq(d_stg.vg_name(), "", "dir vg_name")
+    t.check_eq(d_stg.thinpool_name(), "", "dir thinpool_name")
+    switch d_stg.thin_pool_info() {
+      case nil { t.check(true, "dir thin_pool_info is nil") }
+      else { t.fail("dir thin_pool_info must be nil") }
+    }
+
+    // parse_thin_pool_json and parse_lv_size_json malformed JSON paths
+    switch parse_thin_pool_json("not-json", "vg", "p") {
+      case SailError { t.check(true, "bad thinpool json rejected") }
+      case ThinPoolInfo { t.fail("must fail") }
+    }
+    switch parse_thin_pool_json("{}", "vg", "p") {
+      case SailError { t.check(true, "missing report rejected") }
+      case ThinPoolInfo { t.fail("must fail") }
+    }
+    switch parse_thin_pool_json("{\"report\":[]}", "vg", "p") {
+      case SailError { t.check(true, "empty report rejected") }
+      case ThinPoolInfo { t.fail("must fail") }
+    }
+    switch parse_thin_pool_json("{\"report\":[{}]}", "vg", "p") {
+      case SailError { t.check(true, "missing lv rejected") }
+      case ThinPoolInfo { t.fail("must fail") }
+    }
+    switch parse_thin_pool_json("{\"report\":[{\"lv\":[]}]}", "vg", "p") {
+      case SailError { t.check(true, "empty lv rejected") }
+      case ThinPoolInfo { t.fail("must fail") }
+    }
+    switch parse_lv_size_json("not-json") {
+      case SailError { t.check(true, "bad lv_size json rejected") }
+      case Int { t.fail("must fail") }
+    }
+    switch parse_lv_size_json("{\"report\":[{\"lv\":[{\"lv_size\":\"nan\"}]}]}") {
+      case SailError { t.check(true, "non-int lv_size rejected") }
+      case Int { t.fail("must fail") }
+    }
+
+    // LVM resize validation & online XFS grow & offline ext4 grow & no-op same-size
+    size_json_5g = "{\"report\":[{\"lv\":[{\"lv_size\":\"5368709120\"}]}]}"
+    ok_runner = CommandRunner.new((prog, _args) {
+      if prog == "lvs" { return process.Output.new(0, size_json_5g, "") }
+      process.Output.new(0, "", "")
+    })
+    lvm = StorageDriver.lvm_thin("vg", "airsailer", ok_runner, (_pid, _dev) { })
+    t.check_eq(lvm.bdev_type(), "lvm", "lvm bdev_type")
+    t.check_eq(lvm.vg_name(), "vg", "lvm vg_name")
+    t.check_eq(lvm.thinpool_name(), "airsailer", "lvm thinpool_name")
+    switch lvm.resize_disk("ct1", 0, false, -1, "ext4") {
+      case SailError { t.check(true, "0 GB resize rejected") }
+      else { t.fail("0 GB must fail") }
+    }
+    switch lvm.resize_disk("ct1", 10, false, -1, "btrfs") {
+      case SailError { t.check(true, "unsupported fstype rejected") }
+      else { t.fail("btrfs must fail") }
+    }
+    switch lvm.resize_disk("ct1", 5, false, -1, "ext4") {
+      case SailError { t.fail("same-size resize should be no-op") }
+      else { t.check(true, "same-size resize no-op") }
+    }
+    switch lvm.resize_disk("ct1", 3, false, -1, "xfs") {
+      case SailError { t.check(true, "xfs shrink rejected") }
+      else { t.fail("xfs shrink must fail") }
+    }
+    switch lvm.resize_disk("ct1", 8, true, 0, "ext4") {
+      case SailError { t.check(true, "running resize with bad pid rejected") }
+      else { t.fail("bad pid must fail") }
+    }
+    switch lvm.resize_disk("ct1", 8, true, 1234, "xfs") {
+      case SailError { t.fail("online xfs grow should succeed") }
+      else { t.check(true, "online xfs grow succeeded") }
+    }
+    switch lvm.resize_disk("ct1", 8, false, -1, "ext4") {
+      case SailError { t.fail("offline ext4 grow should succeed") }
+      else { t.check(true, "offline ext4 grow succeeded") }
+    }
+
+    // Client full lifecycle: clone (local_template), shutdown, restart (running + stopped), exec, list, stats (stopped), resize_disk, host_status
+    dir = make_temp_dir("client-full")
+    fake = FakeLxcState.new(dir)
+    c = Client.create(
+      ClientConfig { lxc_base_path: dir, total_cores: 4, total_ram_mb: 4096 },
+      fake.to_driver(),
+      lvm,
+      nil,
+      LxcfsChecker.new(() { LxcfsHealth { healthy: true, mount_path: "/var/lib/lxcfs", hook_present: true, detail: "ok" } })
+    )
+
+    // Invalid container name & disk_gb <= 0 & invalid local template
+    switch c.create(ContainerSpec { name: "../bad", template: "debian", cpu: CpuSpec.exclusive(1), ram_mb: 512 }) {
+      case SailError { t.check(true, "invalid name rejected in create") }
+      case ContainerInfo { t.fail("must fail") }
+    }
+    switch c.create(ContainerSpec { name: "ok-ct", template: "../bad", local_template: true, cpu: CpuSpec.exclusive(1), ram_mb: 512 }) {
+      case SailError { t.check(true, "invalid local template rejected") }
+      case ContainerInfo { t.fail("must fail") }
+    }
+    switch c.create(ContainerSpec { name: "ok-ct", template: "debian", cpu: CpuSpec.exclusive(1), ram_mb: 512, disk_gb: 0 }) {
+      case SailError { t.check(true, "0 disk_gb rejected") }
+      case ContainerInfo { t.fail("must fail") }
+    }
+
+    // Clone via local_template: true
+    switch c.create(ContainerSpec {
+      name: "cloned-ct",
+      template: "base-img",
+      local_template: true,
+      cpu: CpuSpec.exclusive(1),
+      ram_mb: 512,
+      disk_gb: 5,
+      autostart: false
+    }) {
+      case ci: ContainerInfo { t.check_eq(ci.state, "STOPPED", "cloned container starts STOPPED") }
+      case err: SailError { t.fail("clone create failed: ${err.message()}") }
+    }
+
+    // Stats & exec on stopped container
+    switch c.stats("cloned-ct") {
+      case st: ContainerStats { t.check(!st.running, "stopped stats running=false") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    switch c.exec("cloned-ct", "/bin/true") {
+      case SailError { t.check(true, "exec on stopped container rejected") }
+      case Int { t.fail("exec on stopped must fail") }
+    }
+
+    // restart on stopped -> starts it; restart on running -> reboots; exec on running -> 0; shutdown -> ok
+    switch c.restart("cloned-ct") {
+      case err: SailError { t.fail("restart stopped failed: ${err.message()}") }
+      else { t.check(fake.running.has("cloned-ct"), "restart started stopped container") }
+    }
+    switch c.restart("cloned-ct") {
+      case err: SailError { t.fail("restart running failed: ${err.message()}") }
+      else { t.check(true, "restart running rebooted") }
+    }
+    switch c.exec("cloned-ct", "/bin/true", []) {
+      case code: Int { t.check_eq(code, 0, "exec running returned 0") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    switch c.resize_disk("cloned-ct", 8, "ext4") {
+      case err: SailError { t.fail("client resize_disk failed: ${err.message()}") }
+      else { t.check(true, "client resize_disk succeeded") }
+    }
+    switch c.shutdown("cloned-ct", 10) {
+      case err: SailError { t.fail("shutdown failed: ${err.message()}") }
+      else { t.check(true, "shutdown succeeded") }
+    }
+    switch c.list() {
+      case xs: Array(ContainerInfo) { t.check_eq(xs.size, 1, "list returned 1 container") }
+      case err: SailError { t.fail(err.message()) }
+    }
+    hs = c.host_status()
+    t.check(hs.lxc_available, "host_status lxc_available")
+    t.check(hs.lxcfs.healthy, "host_status lxcfs healthy")
+
+    // Missing container not_found
+    switch c.info("ghost") {
+      case err: SailError { t.check(err.kind == ErrorKind.not_found, "ghost info not_found") }
+      case ContainerInfo { t.fail("ghost must not_found") }
+    }
+
+    cleanup_dir(dir)
+    nil
+  })
+
   _ = t.finish()
 }

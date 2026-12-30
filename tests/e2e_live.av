@@ -107,7 +107,63 @@ fn main {
     }
     t.check_eq(rc, 0, "attach_run_wait exec returned 0")
 
-    // Idempotent start/stop and clean destroy
+    // Inspection: list() and info()
+    switch client.list() {
+      case xs: Array(ContainerInfo) { t.check(xs.size >= 1, "list includes live container") }
+      case err: SailError { t.fail("list failed: ${err.message()}") }
+    }
+    switch client.info(ct_name) {
+      case info: ContainerInfo { t.check_eq(info.state, "RUNNING", "info reports RUNNING") }
+      case err: SailError { t.fail("info failed: ${err.message()}") }
+    }
+
+    // Live reboot2 via restart()
+    switch client.restart(ct_name, 30) {
+      case err: SailError { t.fail("restart (reboot2) failed: ${err.message()}") }
+      else { t.check(true, "live restart (reboot2) succeeded") }
+    }
+
+    // Graceful shutdown -> start
+    switch client.shutdown(ct_name, 30) {
+      case err: SailError { t.fail("shutdown failed: ${err.message()}") }
+      else { t.check(true, "graceful shutdown succeeded") }
+    }
+
+    // Offline ext4 shrink (8G -> 6G) while stopped
+    switch client.resize_disk(ct_name, 6, "ext4") {
+      case err: SailError { t.fail("offline ext4 shrink 8G -> 6G failed: ${err.message()}") }
+      else { t.check(true, "offline ext4 shrink 8G -> 6G succeeded") }
+    }
+
+    // Local template clone from stopped container, verify, then destroy clone
+    clone_name = "sail-e2e-clone"
+    if client.driver.is_defined(clone_name) {
+      _ = client.destroy(clone_name, true)
+    }
+    switch client.create(ContainerSpec {
+      name: clone_name,
+      template: ct_name,
+      local_template: true,
+      cpu: CpuSpec.shared(1, 250),
+      ram_mb: 256,
+      disk_gb: 6,
+      autostart: false
+    }) {
+      case cloned: ContainerInfo {
+        t.check_eq(cloned.state, "STOPPED", "cloned container is STOPPED")
+        switch client.destroy(clone_name, true) {
+          case err: SailError { t.fail("destroy clone failed: ${err.message()}") }
+          else { t.check(true, "clone destroyed cleanly") }
+        }
+      }
+      case err: SailError { t.fail("local clone failed: ${err.message()}") }
+    }
+
+    // Restart from stopped -> idempotent start -> stop -> idempotent stop -> destroy
+    switch client.start(ct_name) {
+      case err: SailError { t.fail("start after shrink failed: ${err.message()}") }
+      else { t.check(true, "start after shrink succeeded") }
+    }
     switch client.start(ct_name) {
       case err: SailError { t.fail("idempotent start failed: ${err.message()}") }
       else { t.check(true, "idempotent start succeeded") }
