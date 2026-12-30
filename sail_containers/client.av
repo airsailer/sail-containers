@@ -112,7 +112,7 @@ pub class Client {
 
   pub fn stop(name: String): Void | SailError {
     self.ensure_exists(name)?
-    if !self.driver.is_running(name) {
+    if self.driver.state(name) == "STOPPED" {
       return
     }
     self.driver.stop(name)
