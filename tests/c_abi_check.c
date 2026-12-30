@@ -8,6 +8,7 @@
  *   cc -I/path/to/lxc/src -I. tests/c_abi_check.c -o /tmp/c_abi_check
  */
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <lxc/lxccontainer.h>
@@ -53,5 +54,27 @@ int main(void) {
     printf("upstream offsetof(set_timeout)        = %zu\n", UP_OFF_SET_TIMEOUT);
     printf("upstream sizeof(struct bdev_specs)    = %zu\n", UP_SIZE_BDEV);
     printf("upstream sizeof(lxc_attach_options_t) = %zu\n", UP_SIZE_ATTACH);
+
+    /* Assert exact byte-for-byte parity with c/lxc_abi.h (verified on x86_64 LXC 7.0). */
+    assert(UP_SIZE_CONTAINER == 584);
+    assert(UP_OFF_IS_DEFINED == 80);
+    assert(UP_OFF_STATE == 88);
+    assert(UP_OFF_IS_RUNNING == 96);
+    assert(UP_OFF_INIT_PID == 120);
+    assert(UP_OFF_START == 136);
+    assert(UP_OFF_STOP == 152);
+    assert(UP_OFF_DESTROY == 200);
+    assert(UP_OFF_CREATE == 216);
+    assert(UP_OFF_SHUTDOWN == 248);
+    assert(UP_OFF_GET_CGROUP == 312);
+    assert(UP_OFF_SET_CGROUP == 320);
+    assert(UP_OFF_CLONE == 344);
+    assert(UP_OFF_ATTACH_RUN_WAIT == 376);
+    assert(UP_OFF_DESTROY_SNAP == 480);
+    assert(UP_OFF_REBOOT2 == 512);
+    assert(UP_OFF_SET_TIMEOUT == 576);
+    assert(UP_SIZE_BDEV == 80);
+    assert(UP_SIZE_ATTACH == 96);
+    printf("ABI PARITY VERIFIED (ALL 19 ASSERTIONS PASSED)\n");
     return 0;
 }

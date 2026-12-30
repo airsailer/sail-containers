@@ -1,5 +1,23 @@
 # Sail Containers changelog
 
+## 0.3.0 - 2026-12-30
+
+### Added
+* **avant rewrite:** Complete rewrite of Sail Containers from Crystal to Avant (`v0.88.0`), compiling to a small native binary with zero external runtime dependencies.
+* **liblxc shim:** Added a thin C shim (`c/avant_lxc_shim.c` + `c/lxc_abi.h`) loading `liblxc.so.1` via `dlopen` with generation-tagged refcounted handles, thread-local error strings, blocking FFI calls, and ABI compatibility tests (`tests/c_abi_check.c`).
+* **lxcfs integration:** Added `LxcfsChecker` and `LxcfsPolicy` (`required` in production, `optional` locally, `disabled`) verifying live FUSE `/var/lib/lxcfs` mounts and LXC mount hooks before container startup so containers never silently fall back to host `/proc`.
+* **fractional cpu pools:** Added disjoint Exclusive and Shared CPU pools (`CpuSpec.exclusive`, `CpuSpec.shared`) supporting fractional millicore quotas (`lxc.cgroup2.cpu.max`, e.g. `25000 100000` for `0.25` CPU and `50000 100000` for `2x0.25` CPU) pinned strictly away from exclusive-core workloads.
+* **online ext4 resize:** Added native `EXT4_IOC_RESIZE_FS` live online ext4 filesystem resize in the C shim (with `S_ISBLK` and `st_rdev == st_dev` safety guards) plus safe offline shrink support for LVM thin-pool volumes.
+* **ci:** Added comprehensive GitHub Actions CI (`ci.yml` + `e2e.yml`) running formatting, typechecking, Avant unit/integration coverage (`lcov.info`), C shim ASan/UBSan + TSan + `gcov` coverage, mutation testing (`avant test --mutate`), ABI checks, and live LXC 7.0 + LXCFS 7.0 + LVM thin-pool E2E tests.
+
+### Changed
+* **lifecycle:** Made `Client.start` and `Client.stop` idempotent when the container is already in the target state, while still surfacing `liblxc` errors on unknown/unopenable handles.
+* **config:** Preserved custom sysadmin directives alongside managed `lxc.cgroup2.*` and `lxc.net.*` sections, with automatic `common.conf` inclusion and input validation against newline and NUL injection.
+
+### Fixed
+* **teardown:** Waited for `STOPPED` state after `c->stop()` and retried destroy cleanly so LVM thin-pool volumes never fail teardown with busy-device errors.
+* **validation:** Hardened LVM VG/LV name validation, RAM unit overflow bounds, cpuset deduplication/sorting, and LXCFS shadowed-mount detection.
+
 ## 0.2.0 - 2026-06-10
 
 ### Added

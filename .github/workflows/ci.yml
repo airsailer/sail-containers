@@ -10,6 +10,10 @@ on:
     paths-ignore:
       - '**.md'
       - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,7 +23,7 @@ env:
   AVANT_VERSION: "v0.88.0"
 
 jobs:
-  test:
+  test-and-coverage:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -32,15 +36,73 @@ jobs:
           echo "/tmp/avant/bin" >> "$GITHUB_PATH"
           /tmp/avant/bin/avant version
 
-      - name: Format check
-        run: avant format --check sail_containers.av sail_containers tests
+      - name: Format & typecheck
+        run: |
+          avant format --check sail_containers.av sail_containers tests
+          avant check tests/test_sail_containers.av tests/e2e_live.av
 
-      - name: Run Avant unit & regression tests
-        run: avant test tests/test_sail_containers.av
+      - name: Run Avant unit & integration tests with coverage
+        run: |
+          avant test --coverage --coverage-full-lines tests/test_sail_containers.av | tee /tmp/avant-cov.txt
+          {
+            echo "## Sail Containers — Avant Test Coverage"
+            echo '```'
+            grep -A 40 "^---" /tmp/avant-cov.txt || tail -30 /tmp/avant-cov.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run C shim tests under ASan + UBSan and TSan
+      - name: Run C shim tests under ASan + UBSan, TSan, and gcov coverage
         run: |
           gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g c/avant_lxc_shim.c tests/c_shim_test.c -ldl -lpthread -o /tmp/sail_shim_asan
           /tmp/sail_shim_asan
           gcc -Wall -Wextra -Werror -fsanitize=thread -g c/avant_lxc_shim.c tests/c_shim_test.c -ldl -lpthread -o /tmp/sail_shim_tsan
           /tmp/sail_shim_tsan
+          gcc -Wall -Wextra -Werror --coverage -O0 -g c/avant_lxc_shim.c tests/c_shim_test.c -ldl -lpthread -o /tmp/sail_shim_cov
+          /tmp/sail_shim_cov
+          gcov -o /tmp sail_shim_cov-avant_lxc_shim | tee /tmp/c-cov.txt
+          {
+            echo "## Sail Containers — C Shim Coverage (gcov)"
+            echo '```'
+            cat /tmp/c-cov.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify release binary compilation
+        run: avant compile tests/e2e_live.av /tmp/sail_e2e_live --release --cpu=baseline
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sail-containers-coverage
+          path: |
+            coverage/lcov.info
+            /tmp/avant-cov.txt
+            /tmp/c-cov.txt
+
+  mutation-testing:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Avant
+        run: |
+          curl -fsSL "https://github.com/avant-lang/avant/releases/download/${AVANT_VERSION}/avant-${AVANT_VERSION}-linux-x86_64.tar.gz" -o /tmp/avant.tar.gz
+          mkdir -p /tmp/avant
+          tar -xzf /tmp/avant.tar.gz -C /tmp/avant --strip-components=1
+          echo "/tmp/avant/bin" >> "$GITHUB_PATH"
+
+      - name: Run mutation testing
+        run: |
+          avant test --mutate tests/test_sail_containers.av | tee /tmp/mutation-report.txt
+          {
+            echo "## Sail Containers — Mutation Testing"
+            echo '```'
+            grep -E "^(mutate |Mutation score:)" /tmp/mutation-report.txt || head -20 /tmp/mutation-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutation testing report
+        uses: actions/upload-artifact@v4
+        with:
+          name: sail-containers-mutation-report
+          path: /tmp/mutation-report.txt

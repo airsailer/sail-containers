@@ -5,6 +5,9 @@ on:
   pull_request:
     types: [labeled, synchronize, opened, reopened]
 
+permissions:
+  contents: read
+
 env:
   AVANT_VERSION: "v0.88.0"
 
@@ -34,12 +37,18 @@ jobs:
           sudo apt-get install -y lxc lxc-templates lxcfs lvm2 thin-provisioning-tools fuse3 uidmap
           sudo systemctl enable --now lxcfs
 
+      - name: Verify C ABI compatibility against installed LXC 7.0 headers
+        run: |
+          test -f /usr/include/lxc/lxccontainer.h
+          gcc -Wall -Wextra -Werror -I/usr/include -Ic tests/c_abi_check.c -o /tmp/c_abi_check
+          /tmp/c_abi_check
+
       - name: Setup LVM Loop Thin-Pool (vg/airsailer)
         run: |
           truncate -s 16G /tmp/lvm_disk.img
-          sudo losetup /dev/loop8 /tmp/lvm_disk.img
-          sudo pvcreate /dev/loop8
-          sudo vgcreate vg /dev/loop8
+          LOOP=$(sudo losetup -f --show /tmp/lvm_disk.img)
+          sudo pvcreate "$LOOP"
+          sudo vgcreate vg "$LOOP"
           sudo lvcreate -n airsailer -l 100%FREE --type thin-pool --chunksize 256k -Zn vg
           sudo lvchange --discards passdown vg/airsailer || true
 
