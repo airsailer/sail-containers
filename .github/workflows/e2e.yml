@@ -1,23 +1,32 @@
 name: E2E Integration Tests (LXC 7.0, LXCFS 7.0 & LVM Thin-Pool)
 
 on:
-  workflow_dispatch:
   pull_request:
-    types: [labeled, synchronize, opened, reopened]
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   AVANT_VERSION: "v0.88.0"
 
 jobs:
   e2e-tests:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e' ||
-      contains(github.event.pull_request.labels.*.name, 'run-e2e')
-
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,10 +62,50 @@ jobs:
           sudo lvcreate -n airsailer -l 100%FREE --type thin-pool --chunksize 256k -Zn vg
           sudo lvchange --discards passdown vg/airsailer || true
 
-      - name: Compile and Run Live E2E Binary
+      - name: Run Live E2E Suite with Coverage & JUnit
         run: |
-          avant compile tests/e2e_live.av /tmp/sail_e2e_live --release --cpu=baseline
-          sudo /tmp/sail_e2e_live
+          sudo env PATH="/tmp/avant:$PATH" avant test --coverage --coverage-full-lines --junit junit-e2e.xml tests/e2e_live.av | tee /tmp/e2e-cov.txt
+          sudo chown -R "$(id -u):$(id -g)" coverage junit-e2e.xml
+          cp coverage/lcov.info coverage/e2e.lcov
+          {
+            echo "## Sail Containers — Live E2E Coverage"
+            echo '```'
+            grep -A 40 "^---" /tmp/e2e-cov.txt || tail -30 /tmp/e2e-cov.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload E2E coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/e2e.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/e2e.lcov
+          flags: e2e
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload E2E test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-e2e.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-e2e.xml
+          flags: e2e
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload E2E coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sail-containers-e2e-coverage
+          path: |
+            coverage/e2e.lcov
+            junit-e2e.xml
+            /tmp/e2e-cov.txt
 
       - name: Dump LXC Diagnostics on Failure
         if: failure()
