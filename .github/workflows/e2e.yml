@@ -64,6 +64,7 @@ jobs:
 
       - name: Run Live E2E Suite with Coverage & JUnit
         run: |
+          set -o pipefail
           sudo env PATH="/tmp/avant:$PATH" avant test --coverage --coverage-full-lines --junit junit-e2e.xml tests/e2e_live.av | tee /tmp/e2e-cov.txt
           sudo chown -R "$(id -u):$(id -g)" coverage junit-e2e.xml
           cp coverage/lcov.info coverage/e2e.lcov

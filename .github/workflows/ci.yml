@@ -43,6 +43,7 @@ jobs:
 
       - name: Run Avant unit & integration tests with coverage
         run: |
+          set -o pipefail
           avant test --coverage --coverage-full-lines --junit junit-unit.xml tests/test_sail_containers.av | tee /tmp/avant-cov.txt
           cp coverage/lcov.info coverage/unit.lcov
           {
@@ -131,6 +132,7 @@ jobs:
 
       - name: Run mutation testing
         run: |
+          set -o pipefail
           avant test --mutate tests/test_sail_containers.av | tee /tmp/mutation-report.txt
           {
             echo "## Sail Containers — Mutation Testing"

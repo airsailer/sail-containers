@@ -117,16 +117,18 @@ fn main {
       case err: SailError { t.fail("info failed: ${err.message()}") }
     }
 
-    // Live reboot2 via restart()
+    // Live reboot2 via restart(), then stop cleanly before offline shrink & clone
     switch client.restart(ct_name, 30) {
       case err: SailError { t.fail("restart (reboot2) failed: ${err.message()}") }
       else { t.check(true, "live restart (reboot2) succeeded") }
     }
-
-    // Graceful shutdown -> start
-    switch client.shutdown(ct_name, 30) {
-      case err: SailError { t.fail("shutdown failed: ${err.message()}") }
-      else { t.check(true, "graceful shutdown succeeded") }
+    switch client.stop(ct_name) {
+      case err: SailError { t.fail("stop after restart failed: ${err.message()}") }
+      else { t.check(true, "stopped cleanly after restart") }
+    }
+    switch client.stop(ct_name) {
+      case err: SailError { t.fail("idempotent stop failed: ${err.message()}") }
+      else { t.check(true, "idempotent stop succeeded") }
     }
 
     // Offline ext4 shrink (8G -> 6G) while stopped
@@ -159,7 +161,7 @@ fn main {
       case err: SailError { t.fail("local clone failed: ${err.message()}") }
     }
 
-    // Restart from stopped -> idempotent start -> stop -> idempotent stop -> destroy
+    // Start after shrink -> idempotent start -> graceful shutdown (after init settles) -> destroy
     switch client.start(ct_name) {
       case err: SailError { t.fail("start after shrink failed: ${err.message()}") }
       else { t.check(true, "start after shrink succeeded") }
@@ -168,13 +170,10 @@ fn main {
       case err: SailError { t.fail("idempotent start failed: ${err.message()}") }
       else { t.check(true, "idempotent start succeeded") }
     }
-    switch client.stop(ct_name) {
-      case err: SailError { t.fail("stop failed: ${err.message()}") }
-      else { t.check(true, "stop succeeded") }
-    }
-    switch client.stop(ct_name) {
-      case err: SailError { t.fail("idempotent stop failed: ${err.message()}") }
-      else { t.check(true, "idempotent stop succeeded") }
+    _ = client.exec(ct_name, "/bin/sh", ["-c", "sleep 2"])
+    switch client.shutdown(ct_name, 30) {
+      case err: SailError { t.fail("shutdown failed: ${err.message()}") }
+      else { t.check(true, "graceful shutdown succeeded") }
     }
     switch client.destroy(ct_name, true) {
       case err: SailError { t.fail("destroy failed: ${err.message()}") }
