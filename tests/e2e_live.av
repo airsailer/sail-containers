@@ -1,0 +1,187 @@
+// Live E2E validation suite for sail-containers on a real LXC 7.0 + LXCFS 7.0 + LVM thin-pool host.
+// Run with coverage & JUnit: sudo env PATH="$PATH" avant test --coverage --coverage-full-lines --junit junit-e2e.xml tests/e2e_live.av
+
+import std.testing
+import sail_containers {
+  Client,
+  ClientConfig,
+  ContainerInfo,
+  ContainerSpec,
+  ContainerStats,
+  CpuSpec,
+  LxcfsPolicy,
+  Network,
+  NetworkMode,
+  SailError,
+  StorageMode,
+  has_api_extension,
+  liblxc_available,
+  liblxc_version
+}
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("live LXC 7.0 + LXCFS 7.0 + LVM thin-pool lifecycle and online ext4 resize", () {
+    t.check(liblxc_available(), "liblxc.so.1 available")
+    t.check(liblxc_version().size > 0, "liblxc version non-empty")
+    t.check(has_api_extension("network_ipvlan"), "network_ipvlan extension present")
+    t.check(has_api_extension("cgroup2"), "cgroup2 extension present")
+
+    cfg = ClientConfig {
+      storage_mode: StorageMode.lvm_thin,
+      lvm_vg: "vg",
+      lvm_thinpool: "airsailer",
+      lxcfs_policy: LxcfsPolicy.required,
+      reserved_cores: 1,
+      shared_pool_cores: 2,
+      reserved_ram_mb: 1024
+    }
+    client = Client.create(cfg)
+    hs = client.host_status()
+    t.check(hs.lxcfs.healthy, "LXCFS healthy")
+    tp_ok = if tp = hs.thin_pool { tp.size_bytes > 0 } else { false }
+    t.check(tp_ok, "thinpool vg/airsailer detected")
+
+    ct_name = "sail-e2e-live"
+    if client.driver.is_defined(ct_name) {
+      _ = client.destroy(ct_name, true)
+    }
+
+    spec = ContainerSpec {
+      name: ct_name,
+      template: "debian",
+      distro_release: "trixie",
+      arch: "amd64",
+      cpu: CpuSpec.shared(1, 250),
+      ram_mb: 512,
+      disk_gb: 5,
+      networks: [
+        Network {
+          mode: NetworkMode.veth_routed,
+          ip: "10.99.0.10/32",
+          gateway: "10.99.0.1",
+          name: "eth0"
+        }
+      ],
+      autostart: true
+    }
+
+    ci = switch client.create(spec) {
+      case info: ContainerInfo { info }
+      case err: SailError {
+        t.fail("create failed: ${err.message()}")
+        return nil
+      }
+    }
+    t.check_eq(ci.state, "RUNNING", "container started in RUNNING state")
+    t.check(ci.pid > 1, "container has valid init pid")
+
+    st = switch client.stats(ct_name) {
+      case s: ContainerStats { s }
+      case err: SailError {
+        _ = client.destroy(ct_name, true)
+        t.fail("stats failed: ${err.message()}")
+        return nil
+      }
+    }
+    t.check(st.running, "live stats running")
+    t.check_eq(st.memory_max_bytes, 512 * 1024 * 1024, "live stats memory_max_bytes is 512MiB")
+
+    switch client.resize_disk(ct_name, 8, "ext4") {
+      case err: SailError {
+        _ = client.destroy(ct_name, true)
+        t.fail("online resize failed: ${err.message()}")
+        return nil
+      }
+      else { t.check(true, "online ext4 resize 5G -> 8G succeeded") }
+    }
+
+    rc = switch client.exec(ct_name, "/bin/sh", ["-c", "df -h / && head -n 2 /proc/meminfo && nproc"]) {
+      case code: Int { code }
+      case err: SailError {
+        _ = client.destroy(ct_name, true)
+        t.fail("exec failed: ${err.message()}")
+        return nil
+      }
+    }
+    t.check_eq(rc, 0, "attach_run_wait exec returned 0")
+
+    // Inspection: list() and info()
+    switch client.list() {
+      case xs: Array(ContainerInfo) { t.check(xs.size >= 1, "list includes live container") }
+      case err: SailError { t.fail("list failed: ${err.message()}") }
+    }
+    switch client.info(ct_name) {
+      case info: ContainerInfo { t.check_eq(info.state, "RUNNING", "info reports RUNNING") }
+      case err: SailError { t.fail("info failed: ${err.message()}") }
+    }
+
+    // Live reboot2 via restart(), then stop cleanly before offline shrink & clone
+    switch client.restart(ct_name, 30) {
+      case err: SailError { t.fail("restart (reboot2) failed: ${err.message()}") }
+      else { t.check(true, "live restart (reboot2) succeeded") }
+    }
+    switch client.stop(ct_name) {
+      case err: SailError { t.fail("stop after restart failed: ${err.message()}") }
+      else { t.check(true, "stopped cleanly after restart") }
+    }
+    switch client.stop(ct_name) {
+      case err: SailError { t.fail("idempotent stop failed: ${err.message()}") }
+      else { t.check(true, "idempotent stop succeeded") }
+    }
+
+    // Offline ext4 shrink (8G -> 6G) while stopped
+    switch client.resize_disk(ct_name, 6, "ext4") {
+      case err: SailError { t.fail("offline ext4 shrink 8G -> 6G failed: ${err.message()}") }
+      else { t.check(true, "offline ext4 shrink 8G -> 6G succeeded") }
+    }
+
+    // Local template clone from stopped container, verify, then destroy clone
+    clone_name = "sail-e2e-clone"
+    if client.driver.is_defined(clone_name) {
+      _ = client.destroy(clone_name, true)
+    }
+    switch client.create(ContainerSpec {
+      name: clone_name,
+      template: ct_name,
+      local_template: true,
+      snapshot_clone: true,
+      cpu: CpuSpec.shared(1, 250),
+      ram_mb: 256,
+      disk_gb: 6,
+      autostart: false
+    }) {
+      case cloned: ContainerInfo {
+        t.check_eq(cloned.state, "STOPPED", "cloned container is STOPPED")
+        switch client.destroy(clone_name, true) {
+          case err: SailError { t.fail("destroy clone failed: ${err.message()}") }
+          else { t.check(true, "clone destroyed cleanly") }
+        }
+      }
+      case err: SailError { t.fail("local clone failed: ${err.message()}") }
+    }
+
+    // Start after shrink -> idempotent start -> graceful shutdown (after init settles) -> destroy
+    switch client.start(ct_name) {
+      case err: SailError { t.fail("start after shrink failed: ${err.message()}") }
+      else { t.check(true, "start after shrink succeeded") }
+    }
+    switch client.start(ct_name) {
+      case err: SailError { t.fail("idempotent start failed: ${err.message()}") }
+      else { t.check(true, "idempotent start succeeded") }
+    }
+    _ = client.exec(ct_name, "/bin/sh", ["-c", "sleep 2"])
+    switch client.shutdown(ct_name, 30) {
+      case err: SailError { t.fail("shutdown failed: ${err.message()}") }
+      else { t.check(true, "graceful shutdown succeeded") }
+    }
+    switch client.destroy(ct_name, true) {
+      case err: SailError { t.fail("destroy failed: ${err.message()}") }
+      else { t.check(true, "destroyed cleanly") }
+    }
+    nil
+  })
+
+  _ = t.finish()
+}

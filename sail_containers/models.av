@@ -1,0 +1,185 @@
+// Domain models for sail_containers.
+
+import sail_containers.errors { SailError }
+
+pub enum NetworkMode {
+  ipvlan_l3s
+  veth_routed
+}
+
+pub enum StorageMode {
+  dir
+  lvm_thin
+}
+
+pub enum LxcfsPolicy {
+  required
+  optional
+  disabled
+}
+
+pub struct Network {
+  pub mode: NetworkMode = NetworkMode.ipvlan_l3s
+  pub link: String = ""
+  pub ip: String
+  pub gateway: String = "dev"
+  pub l2proxy: Bool = true
+  pub mtu: Int = 0
+  pub name: String = "eth0"
+}
+
+// CPU allocation request:
+// - Exclusive (shared == false): pins `vcpus` dedicated physical cores (`millicores == vcpus * 1000`),
+//   never shared with any other container, with `cpu.max = max`.
+// - Shared (shared == true): pins `vcpus` cores from the host's Shared Pool and enforces
+//   `cpu.max = "<quota_us> 100000"` where `quota_us = millicores * 100` (e.g., 250m -> 25000 100000,
+//   500m across 2 vCPUs -> 50000 100000).
+pub struct CpuSpec {
+  pub vcpus: Int
+  pub millicores: Int
+  pub shared: Bool
+
+  pub fn self.exclusive(cores: Int): CpuSpec {
+    CpuSpec { vcpus: cores, millicores: cores * 1000, shared: false }
+  }
+
+  pub fn self.shared(vcpus: Int, millicores_total: Int): CpuSpec {
+    CpuSpec { vcpus: vcpus, millicores: millicores_total, shared: true }
+  }
+
+  pub fn cpu_max_directive: String {
+    if !self.shared {
+      return "max"
+    }
+    quota_us = self.millicores * 100
+    "${quota_us} 100000"
+  }
+}
+
+pub struct ContainerSpec {
+  pub name: String
+  pub template: String
+  pub distro_release: String? = nil
+  pub arch: String = "amd64"
+  pub local_template: Bool = false
+  pub cpu: CpuSpec = CpuSpec.exclusive(1)
+  pub ram_mb: Int = 512
+  pub disk_gb: Int = 10
+  pub networks: Array(Network) = []
+  pub autostart: Bool = true
+  pub snapshot_clone: Bool = true
+}
+
+pub struct ContainerInfo {
+  pub name: String
+  pub state: String
+  pub pid: Int
+  pub networks: Array(Network)
+  pub cpus: String?
+  pub cpu_max: String?
+  pub ram: String?
+  pub rootfs: String?
+}
+
+pub struct ContainerStats {
+  pub name: String
+  pub running: Bool
+  pub pid: Int
+  pub memory_current_bytes: Int
+  pub memory_max_bytes: Int
+  pub pids_current: Int
+  pub cpu_usage_usec: Int
+}
+
+pub struct ThinPoolInfo {
+  pub vg: String
+  pub pool: String
+  pub size_bytes: Int
+  pub data_percent: Float64
+  pub metadata_percent: Float64
+}
+
+pub struct LxcfsHealth {
+  pub healthy: Bool
+  pub mount_path: String
+  pub hook_present: Bool
+  pub detail: String
+}
+
+pub struct HostCapacity {
+  pub total_cores: Int
+  pub reserved_cores: Int
+  pub exclusive_used_cores: Int
+  pub shared_pool_cores: Int
+  pub shared_used_millicores: Int
+  pub shared_capacity_millicores: Int
+  pub total_ram_mb: Int
+  pub reserved_ram_mb: Int
+  pub used_ram_mb: Int
+}
+
+pub struct HostStatus {
+  pub lxc_available: Bool
+  pub lxc_version: String
+  pub capacity: HostCapacity
+  pub lxcfs: LxcfsHealth
+  pub thin_pool: ThinPoolInfo?
+}
+
+// Parses a RAM string like "512M", "4G", "1024K", "1T", or raw integer MB ("512") into MiB.
+pub fn parse_ram_mb(raw: String): Int | SailError {
+  s = raw.strip()
+  if s.size == 0 {
+    return SailError.invalid_config("RAM size cannot be empty")
+  }
+  last = s.slice(s.size - 1, s.size)
+  if last >= "0" && last <= "9" {
+    if n = s.to_i() {
+      if n <= 0 {
+        return SailError.invalid_config("RAM size must be positive: '${raw}'")
+      }
+      return n
+    }
+    return SailError.invalid_config("invalid RAM size: '${raw}'")
+  }
+  num_part = s.slice(0, s.size - 1)
+  n = if v = num_part.to_i() {
+    v
+  } else {
+    return SailError.invalid_config("invalid RAM size: '${raw}'")
+  }
+  if n <= 0 {
+    return SailError.invalid_config("RAM size must be positive: '${raw}'")
+  }
+  if last == "M" || last == "m" {
+    if n > 1073741824 {
+      return SailError.invalid_config("RAM size too large: '${raw}'")
+    }
+    return n
+  }
+  if last == "G" || last == "g" {
+    if n > 1048576 {
+      return SailError.invalid_config("RAM size too large: '${raw}'")
+    }
+    return n * 1024
+  }
+  if last == "T" || last == "t" {
+    if n > 1024 {
+      return SailError.invalid_config("RAM size too large: '${raw}'")
+    }
+    return n * 1024 * 1024
+  }
+  if last == "K" || last == "k" {
+    return if n < 1024 { 1 } else { n / 1024 }
+  }
+  SailError.invalid_config("unsupported RAM unit in '${raw}' (expected K, M, G, or T)")
+}
+
+// Formats MiB into an LXC cgroup2 memory.max value (e.g. "512M", "4G").
+pub fn format_ram_mb(mb: Int): String {
+  if mb >= 1024 && mb % 1024 == 0 {
+    gb = mb / 1024
+    return "${gb}G"
+  }
+  "${mb}M"
+}

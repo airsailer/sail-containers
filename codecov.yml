@@ -1,0 +1,15 @@
+codecov:
+  notify:
+    wait_for_ci: true
+    after_n_builds: 3
+
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 2%
+    patch:
+      default:
+        target: auto
+        threshold: 2%

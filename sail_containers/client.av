@@ -1,0 +1,361 @@
+// High-level Sail Containers single-node engine client.
+
+import std.fs
+import sail_containers.config_editor { LxcConfigEditor }
+import sail_containers.driver { LxcDriver }
+import sail_containers.errors { SailError }
+import sail_containers.lxc_ffi { host_cpu_count, host_mem_mb, is_valid_name }
+import sail_containers.lxcfs { LxcfsChecker, enforce_lxcfs_policy }
+import sail_containers.models {
+  ContainerInfo,
+  ContainerSpec,
+  ContainerStats,
+  HostStatus,
+  LxcfsPolicy,
+  StorageMode,
+  ThinPoolInfo,
+  format_ram_mb
+}
+import sail_containers.resource_manager { ResourceManager }
+import sail_containers.state_bootstrapper { bootstrap_allocations }
+import sail_containers.storage { StorageDriver }
+
+pub struct ClientConfig {
+  pub lxc_base_path: String = "/var/lib/lxc"
+  pub storage_mode: StorageMode = StorageMode.dir
+  pub lvm_vg: String = "vg"
+  pub lvm_thinpool: String = "airsailer"
+  pub lxcfs_policy: LxcfsPolicy = LxcfsPolicy.optional
+  pub total_cores: Int = 0
+  pub reserved_cores: Int = 0
+  pub shared_pool_cores: Int = 0
+  pub shared_overcommit_pct: Int = 100
+  pub total_ram_mb: Int = 0
+  pub reserved_ram_mb: Int = 0
+}
+
+pub class Client {
+  pub config: ClientConfig
+  pub driver: LxcDriver
+  pub storage: StorageDriver
+  pub resources: ResourceManager
+  pub lxcfs: LxcfsChecker
+
+  pub fn self.create(
+    config: ClientConfig = ClientConfig { },
+    driver: LxcDriver? = nil,
+    storage: StorageDriver? = nil,
+    resources: ResourceManager? = nil,
+    lxcfs: LxcfsChecker? = nil
+  ): Client {
+    drv = driver ?? LxcDriver.liblxc(config.lxc_base_path)
+    stg = storage ?? switch config.storage_mode {
+      case lvm_thin { StorageDriver.lvm_thin(config.lvm_vg, config.lvm_thinpool) }
+      case dir { StorageDriver.dir() }
+    }
+    chk = lxcfs ?? LxcfsChecker.host()
+    res = if r = resources {
+      r
+    } else {
+      cores = if config.total_cores > 0 { config.total_cores } else { host_cpu_count() }
+      ram = if config.total_ram_mb > 0 { config.total_ram_mb } else { host_mem_mb() }
+      initial = bootstrap_allocations(config.lxc_base_path)
+      ResourceManager.create(
+        cores,
+        ram,
+        config.reserved_cores,
+        config.shared_pool_cores,
+        config.shared_overcommit_pct,
+        config.reserved_ram_mb,
+        initial
+      )
+    }
+    Client.new(config, drv, stg, res, chk)
+  }
+
+  fn initialize(self.config, self.driver, self.storage, self.resources, self.lxcfs) {
+  }
+
+  fn config_path(name: String): String {
+    "${self.config.lxc_base_path}/${name}/config"
+  }
+
+  fn ensure_valid_name(name: String): Void | SailError {
+    if !is_valid_name(name) {
+      return SailError.invalid_config("invalid container name: '${name}'")
+    }
+  }
+
+  fn ensure_exists(name: String): Void | SailError {
+    self.ensure_valid_name(name)?
+    switch fs.read(self.config_path(name)) {
+      case String { return }
+      case IoError {
+        if self.driver.is_defined(name) {
+          return
+        }
+        return SailError.not_found("container '${name}' does not exist")
+      }
+    }
+  }
+
+  // --- Lifecycle ---
+
+  pub fn start(name: String): Void | SailError {
+    self.ensure_exists(name)?
+    enforce_lxcfs_policy(self.config.lxcfs_policy, self.lxcfs)?
+    if self.driver.is_running(name) {
+      return
+    }
+    self.driver.start(name)
+  }
+
+  pub fn stop(name: String): Void | SailError {
+    self.ensure_exists(name)?
+    if self.driver.state(name) == "STOPPED" {
+      return
+    }
+    self.driver.stop(name)
+  }
+
+  pub fn shutdown(name: String, timeout_sec: Int = 30): Void | SailError {
+    self.ensure_exists(name)?
+    self.driver.shutdown(name, timeout_sec)
+  }
+
+  pub fn restart(name: String, timeout_sec: Int = 30): Void | SailError {
+    self.ensure_exists(name)?
+    if self.driver.is_running(name) {
+      self.driver.reboot(name, timeout_sec)
+    } else {
+      self.start(name)
+    }
+  }
+
+  // --- Creation & Destruction ---
+
+  pub fn create(spec: ContainerSpec): ContainerInfo | SailError {
+    self.ensure_valid_name(spec.name)?
+    if spec.local_template {
+      self.ensure_valid_name(spec.template)?
+    }
+    if self.driver.is_defined(spec.name) {
+      return SailError.already_exists("container '${spec.name}' already exists")
+    }
+    has_rel = if _ = spec.distro_release { true } else { false }
+    if !spec.local_template && !has_rel {
+      return SailError.invalid_config("distro_release is required when using a remote template")
+    }
+    if spec.disk_gb <= 0 || spec.disk_gb > 1048576 {
+      return SailError.invalid_config("disk_gb must be between 1 and 1048576 GiB")
+    }
+    if spec.autostart {
+      enforce_lxcfs_policy(self.config.lxcfs_policy, self.lxcfs)?
+    }
+
+    alloc = self.resources.allocate(spec.name, spec.cpu, spec.ram_mb)?
+    fssize_bytes = spec.disk_gb * 1024 * 1024 * 1024
+
+    created_ok = if spec.local_template {
+      self.driver.clone_container(
+        spec.template,
+        spec.name,
+        self.storage.bdev_type(),
+        fssize_bytes,
+        spec.snapshot_clone
+      )
+    } else {
+      rel = spec.distro_release ?? ""
+      self.driver.create_download(
+        spec.name,
+        spec.template,
+        rel,
+        spec.arch,
+        self.storage.bdev_type(),
+        self.storage.vg_name(),
+        self.storage.thinpool_name(),
+        "ext4",
+        fssize_bytes
+      )
+    }
+    switch created_ok {
+      case err: SailError {
+        self.resources.release_allocation(spec.name)
+        return err
+      }
+      else { }
+    }
+
+    switch self.inject_config(spec, alloc.cpuset_string()) {
+      case err: SailError {
+        _ = self.driver.destroy(spec.name, true)
+        self.resources.release_allocation(spec.name)
+        return err
+      }
+      else { }
+    }
+
+    if spec.autostart {
+      switch self.driver.start(spec.name) {
+        case err: SailError {
+          _ = self.driver.destroy(spec.name, true)
+          self.resources.release_allocation(spec.name)
+          return err
+        }
+        else { }
+      }
+    }
+
+    switch self.info(spec.name) {
+      case info: ContainerInfo { info }
+      case err: SailError {
+        if self.driver.is_running(spec.name) {
+          _ = self.driver.stop(spec.name)
+        }
+        _ = self.driver.destroy(spec.name, true)
+        self.resources.release_allocation(spec.name)
+        err
+      }
+    }
+  }
+
+  fn inject_config(spec: ContainerSpec, cpuset: String): Void | SailError {
+    editor = LxcConfigEditor.load(self.config_path(spec.name))?
+    editor.set("lxc.uts.name", spec.name)
+    editor.set("lxc.cgroup2.cpuset.cpus", cpuset)
+    editor.set("lxc.cgroup2.cpu.max", spec.cpu.cpu_max_directive())
+    editor.set("lxc.cgroup2.memory.max", format_ram_mb(spec.ram_mb))
+    editor.set("lxc.cgroup2.memory.swap.max", "0")
+    editor.set("lxc.start.auto", if spec.autostart { "1" } else { "0" })
+    editor.set_networks(spec.networks)
+    editor.ensure_common_include()
+    editor.save()
+  }
+
+  pub fn destroy(name: String, force: Bool = true): Void | SailError {
+    self.ensure_exists(name)?
+    if self.driver.is_running(name) {
+      if !force {
+        return SailError.invalid_config("container '${name}' is running; stop it or pass force = true")
+      }
+      self.driver.stop(name)?
+    }
+    self.driver.destroy(name, true)?
+    self.resources.release_allocation(name)
+  }
+
+  pub fn resize_disk(name: String, new_size_gb: Int, fstype: String = "ext4"): Void | SailError {
+    self.ensure_exists(name)?
+    running = self.driver.is_running(name)
+    pid = if running { self.driver.init_pid(name) } else { -1 }
+    self.storage.resize_disk(name, new_size_gb, running, pid, fstype)
+  }
+
+  // --- Inspection & Telemetry ---
+
+  pub fn info(name: String): ContainerInfo | SailError {
+    self.ensure_exists(name)?
+    editor = LxcConfigEditor.load(self.config_path(name))?
+    st = self.driver.state(name)
+    pid = if st == "RUNNING" { self.driver.init_pid(name) } else { -1 }
+    ContainerInfo {
+      name: name,
+      state: st,
+      pid: pid,
+      networks: editor.parse_networks(),
+      cpus: editor.get("lxc.cgroup2.cpuset.cpus"),
+      cpu_max: editor.get("lxc.cgroup2.cpu.max"),
+      ram: editor.get("lxc.cgroup2.memory.max"),
+      rootfs: editor.get_custom_value("lxc.rootfs.path")
+    }
+  }
+
+  pub fn list: Array(ContainerInfo) | SailError {
+    out: Array(ContainerInfo) = []
+    entries = switch fs.list(self.config.lxc_base_path) {
+      case xs: Array(String) { xs }
+      case IoError { return out }
+    }
+    for name in entries {
+      switch fs.read(self.config_path(name)) {
+        case String {
+          switch self.info(name) {
+            case ci: ContainerInfo { out.push(ci) }
+            case SailError { }
+          }
+        }
+        case IoError { continue }
+      }
+    }
+    out
+  }
+
+  pub fn stats(name: String): ContainerStats | SailError {
+    self.ensure_exists(name)?
+    running = self.driver.is_running(name)
+    if !running {
+      return ContainerStats {
+        name: name,
+        running: false,
+        pid: -1,
+        memory_current_bytes: 0,
+        memory_max_bytes: 0,
+        pids_current: 0,
+        cpu_usage_usec: 0
+      }
+    }
+    pid = self.driver.init_pid(name)
+    mem_cur = parse_int_or_zero(switch self.driver.get_cgroup_item(name, "memory.current") { case s: String { s } case SailError { "0" } })
+    mem_max = parse_int_or_zero(switch self.driver.get_cgroup_item(name, "memory.max") { case s: String { s } case SailError { "0" } })
+    pids_cur = parse_int_or_zero(switch self.driver.get_cgroup_item(name, "pids.current") { case s: String { s } case SailError { "0" } })
+    cpu_stat = switch self.driver.get_cgroup_item(name, "cpu.stat") { case s: String { s } case SailError { "" } }
+    cpu_usec = parse_cpu_usage_usec(cpu_stat)
+
+    ContainerStats {
+      name: name,
+      running: true,
+      pid: pid,
+      memory_current_bytes: mem_cur,
+      memory_max_bytes: mem_max,
+      pids_current: pids_cur,
+      cpu_usage_usec: cpu_usec
+    }
+  }
+
+  pub fn exec(name: String, program: String, args: Array(String) = []): Int | SailError {
+    self.ensure_exists(name)?
+    if !self.driver.is_running(name) {
+      return SailError.invalid_config("container '${name}' is not running")
+    }
+    self.driver.exec(name, program, args)
+  }
+
+  pub fn host_status: HostStatus {
+    tp: ThinPoolInfo? = switch self.storage.thin_pool_info() {
+      case info: ThinPoolInfo { info }
+      case nil { nil }
+      case SailError { nil }
+    }
+    HostStatus {
+      lxc_available: self.driver.available(),
+      lxc_version: self.driver.version(),
+      capacity: self.resources.capacity(),
+      lxcfs: self.lxcfs.check(),
+      thin_pool: tp
+    }
+  }
+}
+
+fn parse_int_or_zero(s: String): Int {
+  s.strip().to_i() ?? 0
+}
+
+pub fn parse_cpu_usage_usec(cpu_stat: String): Int {
+  for line in cpu_stat.split("\n") {
+    s = line.strip()
+    if s.starts_with("usage_usec ") {
+      return s.slice(11, s.size).strip().to_i() ?? 0
+    }
+  }
+  0
+}

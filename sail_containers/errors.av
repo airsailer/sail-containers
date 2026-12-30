@@ -1,0 +1,53 @@
+// Error types for sail_containers.
+
+pub enum ErrorKind {
+  invalid_config
+  not_found
+  already_exists
+  resource_exhausted
+  lxcfs_unavailable
+  storage_error
+  lxc_error
+  io_error
+}
+
+pub struct SailError: Error {
+  pub kind: ErrorKind
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+
+  pub fn self.invalid_config(msg: String): SailError {
+    SailError { kind: ErrorKind.invalid_config, msg: msg }
+  }
+
+  pub fn self.not_found(msg: String): SailError {
+    SailError { kind: ErrorKind.not_found, msg: msg }
+  }
+
+  pub fn self.already_exists(msg: String): SailError {
+    SailError { kind: ErrorKind.already_exists, msg: msg }
+  }
+
+  pub fn self.resource_exhausted(msg: String): SailError {
+    SailError { kind: ErrorKind.resource_exhausted, msg: msg }
+  }
+
+  pub fn self.lxcfs_unavailable(msg: String): SailError {
+    SailError { kind: ErrorKind.lxcfs_unavailable, msg: msg }
+  }
+
+  pub fn self.storage(msg: String): SailError {
+    SailError { kind: ErrorKind.storage_error, msg: msg }
+  }
+
+  pub fn self.lxc(msg: String): SailError {
+    SailError { kind: ErrorKind.lxc_error, msg: msg }
+  }
+
+  pub fn self.io(msg: String): SailError {
+    SailError { kind: ErrorKind.io_error, msg: msg }
+  }
+}

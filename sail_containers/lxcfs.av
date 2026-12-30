@@ -1,0 +1,145 @@
+// LXCFS preflight and health checker.
+//
+// LXCFS runs as a host-level systemd FUSE daemon mounted at /var/lib/lxcfs and
+// wired into LXC via /usr/share/lxc/config/common.conf.d/00-lxcfs.conf.
+// Because LXC's mount hook silently skips bind-mounts when /var/lib/lxcfs/proc
+// is empty, sail_containers verifies LXCFS health before starting containers
+// when LxcfsPolicy.required is active.
+
+import std.fs
+import sail_containers.errors { SailError }
+import sail_containers.models { LxcfsHealth, LxcfsPolicy }
+
+pub class LxcfsChecker {
+  check_fn: fn(): LxcfsHealth
+
+  pub fn initialize(self.check_fn) {
+  }
+
+  pub fn check: LxcfsHealth {
+    self.check_fn()
+  }
+
+  pub fn self.host(
+    mount_path: String = "/var/lib/lxcfs",
+    mounts_file: String = "/proc/self/mounts",
+    conf_file: String = "/usr/share/lxc/config/common.conf.d/00-lxcfs.conf",
+    hook_file: String = "/usr/share/lxcfs/lxc.mount.hook"
+  ): LxcfsChecker {
+    LxcfsChecker.new(() {
+      check_host_lxcfs(mount_path, mounts_file, conf_file, hook_file)
+    })
+  }
+}
+
+pub fn check_host_lxcfs(
+  mount_path: String,
+  mounts_file: String,
+  conf_file: String,
+  hook_file: String
+): LxcfsHealth {
+  has_conf = switch fs.read(conf_file) {
+    case s: String { s.strip().size > 0 }
+    case IoError { false }
+  }
+  has_hook = switch fs.read(hook_file) {
+    case s: String { s.strip().size > 0 }
+    case IoError { false }
+  }
+  hook_present = has_conf && has_hook
+
+  mounts_text = switch fs.read(mounts_file) {
+    case s: String { s }
+    case err: IoError {
+      return LxcfsHealth {
+        healthy: false,
+        mount_path: mount_path,
+        hook_present: hook_present,
+        detail: "unable to read ${mounts_file}: ${err.message()}"
+      }
+    }
+  }
+
+  mounted = has_lxcfs_mount(mounts_text, mount_path)
+  if !mounted {
+    return LxcfsHealth {
+      healthy: false,
+      mount_path: mount_path,
+      hook_present: hook_present,
+      detail: "lxcfs FUSE mount not active at ${mount_path}"
+    }
+  }
+
+  meminfo_path = "${mount_path}/proc/meminfo"
+  meminfo = switch fs.read(meminfo_path) {
+    case s: String { s }
+    case err: IoError {
+      return LxcfsHealth {
+        healthy: false,
+        mount_path: mount_path,
+        hook_present: hook_present,
+        detail: "lxcfs mount active but ${meminfo_path} unreadable: ${err.message()}"
+      }
+    }
+  }
+  if meminfo.strip().size == 0 {
+    return LxcfsHealth {
+      healthy: false,
+      mount_path: mount_path,
+      hook_present: hook_present,
+      detail: "${meminfo_path} is empty"
+    }
+  }
+
+  if !hook_present {
+    return LxcfsHealth {
+      healthy: false,
+      mount_path: mount_path,
+      hook_present: false,
+      detail: "lxcfs mounted at ${mount_path}, but ${conf_file} or ${hook_file} is missing"
+    }
+  }
+
+  LxcfsHealth {
+    healthy: true,
+    mount_path: mount_path,
+    hook_present: true,
+    detail: "ok"
+  }
+}
+
+pub fn has_lxcfs_mount(mounts_content: String, target_mount: String): Bool {
+  // Evaluate all lines in order so a later mount shadowing target_mount overrides earlier ones.
+  matched = false
+  for line in mounts_content.split("\n") {
+    s = line.strip()
+    if s.size == 0 {
+      continue
+    }
+    fields = s.split(" ")
+    if fields.size >= 3 {
+      src = fields[0]
+      mp = fields[1]
+      fstype = fields[2]
+      if mp == target_mount {
+        matched = fstype == "fuse.lxcfs" || (fstype == "fuse" && src == "lxcfs")
+      }
+    }
+  }
+  matched
+}
+
+pub fn enforce_lxcfs_policy(policy: LxcfsPolicy, checker: LxcfsChecker): Void | SailError {
+  switch policy {
+    case disabled { }
+    case optional { }
+    case required {
+      h = checker.check()
+      if !h.healthy {
+        return SailError.lxcfs_unavailable(
+          "LXCFS is required in production mode but unhealthy: ${h.detail}"
+        )
+      }
+    }
+  }
+}

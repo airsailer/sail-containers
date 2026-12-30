@@ -1,0 +1,10 @@
+[package]
+name = "sail_containers"
+version = "0.3.0"
+
+[c]
+sources = ["c/avant_lxc_shim.c"]
+
+[coverage]
+include = ["."]
+exclude = ["tests"]

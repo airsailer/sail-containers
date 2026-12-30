@@ -1,0 +1,363 @@
+// Strict resource manager with disjoint Exclusive and Shared CPU pools + RAM tracking.
+//
+// - Exclusive allocations (>= 1 full CPU) pin dedicated physical cores and never
+//   share those cores with any other container.
+// - Shared allocations (e.g., 0.25 of 1 CPU or 2 vCPUs at 0.25 each = 500m total)
+//   are placed exclusively inside the host's Shared Pool so budget containers
+//   cannot interfere with exclusive workloads.
+
+import std.sync { Mutex }
+import sail_containers.errors { SailError }
+import sail_containers.models { CpuSpec, HostCapacity }
+
+pub struct Allocation {
+  pub container_name: String
+  pub cpuset: String
+  pub millicores: Int
+  pub shared: Bool
+  pub ram_mb: Int
+
+  pub fn cpuset_string: String {
+    self.cpuset
+  }
+
+  pub fn core_ids: Array(Int) {
+    parse_cpuset(self.cpuset)
+  }
+}
+
+class ResourceState {
+  pub total_cores: Int
+  pub reserved_cores: Int
+  pub shared_pool_cores: Int
+  pub shared_overcommit_pct: Int
+  pub total_ram_mb: Int
+  pub reserved_ram_mb: Int
+  pub allocations: Hash(String, Allocation)
+
+  fn initialize(
+    self.total_cores,
+    self.reserved_cores,
+    self.shared_pool_cores,
+    self.shared_overcommit_pct,
+    self.total_ram_mb,
+    self.reserved_ram_mb,
+    self.allocations
+  ) {
+  }
+}
+
+pub class ResourceManager {
+  mu: Mutex(ResourceState)
+
+  pub fn self.create(
+    total_cores: Int,
+    total_ram_mb: Int,
+    reserved_cores: Int = 0,
+    shared_pool_cores: Int = 0,
+    shared_overcommit_pct: Int = 100,
+    reserved_ram_mb: Int = 0,
+    initial: Hash(String, Allocation)? = nil
+  ): ResourceManager {
+    eff_cores = if total_cores < 1 { 1 } else { total_cores }
+    eff_reserved = if reserved_cores < 0 { 0 } else if reserved_cores > eff_cores { eff_cores } else { reserved_cores }
+    eff_shared = if shared_pool_cores < 0 { 0 } else if shared_pool_cores > eff_cores - eff_reserved { eff_cores - eff_reserved } else { shared_pool_cores }
+    eff_over = if shared_overcommit_pct < 100 { 100 } else { shared_overcommit_pct }
+    eff_ram = if total_ram_mb < 0 { 0 } else { total_ram_mb }
+    eff_res_ram = if reserved_ram_mb < 0 { 0 } else if reserved_ram_mb > eff_ram { eff_ram } else { reserved_ram_mb }
+
+    rm = ResourceManager.new(Mutex(ResourceState).new(ResourceState.new(
+      eff_cores,
+      eff_reserved,
+      eff_shared,
+      eff_over,
+      eff_ram,
+      eff_res_ram,
+      Hash(String, Allocation).new()
+    )))
+    if init_map = initial {
+      rm.mu.with((st) {
+        for k, v in init_map {
+          st.allocations[k] = v
+        }
+      })
+    }
+    rm
+  }
+
+  fn initialize(self.mu) {
+  }
+
+  pub fn allocate(container_name: String, cpu: CpuSpec, ram_mb: Int): Allocation | SailError {
+    if container_name.size == 0 {
+      return SailError.invalid_config("container name cannot be empty")
+    }
+    if cpu.vcpus <= 0 || cpu.millicores <= 0 {
+      return SailError.invalid_config("CPU vcpus and millicores must be positive")
+    }
+    if !cpu.shared && cpu.millicores != cpu.vcpus * 1000 {
+      return SailError.invalid_config("exclusive CPU spec must have millicores == vcpus * 1000")
+    }
+    if cpu.shared && cpu.millicores > cpu.vcpus * 1000 {
+      return SailError.invalid_config("shared CPU millicores cannot exceed vcpus * 1000")
+    }
+    if ram_mb <= 0 {
+      return SailError.invalid_config("RAM must be positive")
+    }
+
+    self.mu.with((st): Allocation | SailError {
+      if st.allocations.has(container_name) {
+        return SailError.already_exists("resources already allocated for '${container_name}'")
+      }
+
+      // 1. Check RAM capacity (never over-provisioned).
+      used_ram = 0
+      for _, alloc in st.allocations {
+        used_ram = used_ram + alloc.ram_mb
+      }
+      avail_ram = st.total_ram_mb - st.reserved_ram_mb - used_ram
+      if ram_mb > avail_ram {
+        return SailError.resource_exhausted(
+          "insufficient RAM for '${container_name}': requested ${ram_mb} MiB, available ${avail_ram} MiB"
+        )
+      }
+
+      // Core layout:
+      // [0 .. reserved_cores - 1]                              -> Host OS headroom
+      // [reserved_cores .. exclusive_end - 1]                  -> Exclusive Pool
+      // [exclusive_end .. total_cores - 1]                     -> Shared Pool (size = shared_pool_cores)
+      exclusive_start = st.reserved_cores
+      exclusive_end = st.total_cores - st.shared_pool_cores
+
+      assigned: Array(Int) = []
+      if !cpu.shared {
+        // Exclusive allocation: find `cpu.vcpus` completely unused cores in [exclusive_start, exclusive_end).
+        // Count ALL allocations (including any bootstrapped shared allocations) occupying this range.
+        used_cores = Hash(Int, Bool).new()
+        for _, alloc in st.allocations {
+          for cid in alloc.core_ids() {
+            if cid >= exclusive_start && cid < exclusive_end {
+              used_cores[cid] = true
+            }
+          }
+        }
+        core = exclusive_start
+        while core < exclusive_end && assigned.size < cpu.vcpus {
+          if !used_cores.has(core) {
+            assigned.push(core)
+          }
+          core = core + 1
+        }
+        if assigned.size < cpu.vcpus {
+          free_count = (exclusive_end - exclusive_start) - used_cores.size
+          return SailError.resource_exhausted(
+            "insufficient exclusive CPU cores for '${container_name}': requested ${cpu.vcpus}, available ${free_count}"
+          )
+        }
+      } else {
+        // Shared allocation: must fit inside Shared Pool and never collide with exclusive cores.
+        if st.shared_pool_cores <= 0 {
+          return SailError.resource_exhausted(
+            "shared CPU allocation requested for '${container_name}', but host has no shared CPU pool configured"
+          )
+        }
+        excl_blocked = Hash(Int, Bool).new()
+        for _, alloc in st.allocations {
+          if !alloc.shared {
+            for cid in alloc.core_ids() {
+              if cid >= exclusive_end && cid < st.total_cores {
+                excl_blocked[cid] = true
+              }
+            }
+          }
+        }
+        effective_shared_cores = st.shared_pool_cores - excl_blocked.size
+        if cpu.vcpus > effective_shared_cores {
+          return SailError.resource_exhausted(
+            "requested ${cpu.vcpus} shared vCPUs exceeds available shared pool cores (${effective_shared_cores})"
+          )
+        }
+        used_shared_m = 0
+        core_load = Hash(Int, Int).new()
+        c = exclusive_end
+        while c < st.total_cores {
+          if !excl_blocked.has(c) {
+            core_load[c] = 0
+          }
+          c = c + 1
+        }
+        for _, alloc in st.allocations {
+          if alloc.shared {
+            used_shared_m = used_shared_m + alloc.millicores
+            cids = alloc.core_ids()
+            per_core = if cids.size > 0 { alloc.millicores / cids.size } else { alloc.millicores }
+            for cid in cids {
+              if cur = core_load[cid] {
+                core_load[cid] = cur + per_core
+              }
+            }
+          }
+        }
+        cap_shared_m = (effective_shared_cores * 1000 * st.shared_overcommit_pct) / 100
+        avail_shared_m = cap_shared_m - used_shared_m
+        if cpu.millicores > avail_shared_m {
+          return SailError.resource_exhausted(
+            "insufficient shared CPU capacity for '${container_name}': requested ${cpu.millicores}m, available ${avail_shared_m}m"
+          )
+        }
+
+        // Pick the `cpu.vcpus` least-loaded cores in the Shared Pool (excluding exclusive-blocked cores).
+        picked = Hash(Int, Bool).new()
+        i = 0
+        while i < cpu.vcpus {
+          best_core = -1
+          best_load = 1000000000
+          cand = exclusive_end
+          while cand < st.total_cores {
+            if !excl_blocked.has(cand) && !picked.has(cand) {
+              load = core_load[cand] ?? 0
+              if load < best_load {
+                best_load = load
+                best_core = cand
+              }
+            }
+            cand = cand + 1
+          }
+          if best_core < 0 {
+            return SailError.resource_exhausted("failed to select shared cores")
+          }
+          picked[best_core] = true
+          assigned.push(best_core)
+          i = i + 1
+        }
+      }
+
+      parts: Array(String) = []
+      for cid in assigned {
+        parts.push(cid.to_s())
+      }
+      alloc = Allocation {
+        container_name: container_name,
+        cpuset: parts.join(","),
+        millicores: cpu.millicores,
+        shared: cpu.shared,
+        ram_mb: ram_mb
+      }
+      st.allocations[container_name] = alloc
+      alloc
+    })
+  }
+
+  pub fn release_allocation(container_name: String) {
+    self.mu.with((st) {
+      st.allocations.delete(container_name)
+    })
+  }
+
+  pub fn capacity: HostCapacity {
+    self.mu.with((st) {
+      excl_used = Hash(Int, Bool).new()
+      shared_used_m = 0
+      used_ram = 0
+      for _, alloc in st.allocations {
+        used_ram = used_ram + alloc.ram_mb
+        if alloc.shared {
+          shared_used_m = shared_used_m + alloc.millicores
+        } else {
+          for cid in alloc.core_ids() {
+            excl_used[cid] = true
+          }
+        }
+      }
+      cap_shared_m = (st.shared_pool_cores * 1000 * st.shared_overcommit_pct) / 100
+      HostCapacity {
+        total_cores: st.total_cores,
+        reserved_cores: st.reserved_cores,
+        exclusive_used_cores: excl_used.size,
+        shared_pool_cores: st.shared_pool_cores,
+        shared_used_millicores: shared_used_m,
+        shared_capacity_millicores: cap_shared_m,
+        total_ram_mb: st.total_ram_mb,
+        reserved_ram_mb: st.reserved_ram_mb,
+        used_ram_mb: used_ram
+      }
+    })
+  }
+
+  pub fn has_allocation(container_name: String): Bool {
+    self.mu.with((st) {
+      st.allocations.has(container_name)
+    })
+  }
+}
+
+// Parses a cpuset string like "0,1" or "2-4,6" into deduplicated, sorted core IDs.
+pub fn parse_cpuset(raw: String): Array(Int) {
+  seen = Hash(Int, Bool).new()
+  out: Array(Int) = []
+  s = raw.strip()
+  if s.size == 0 {
+    return out
+  }
+  for part in s.split(",") {
+    p = part.strip()
+    if p.contains("-") {
+      bounds = p.split("-")
+      if bounds.size == 2 {
+        if a = bounds[0].strip().to_i() {
+          if b = bounds[1].strip().to_i() {
+            if a >= 0 && b >= a && b - a < 4096 {
+              cur = a
+              while cur <= b {
+                if !seen.has(cur) {
+                  seen[cur] = true
+                  out.push(cur)
+                }
+                cur = cur + 1
+              }
+            }
+          }
+        }
+      }
+    } else {
+      if v = p.to_i() {
+        if v >= 0 && !seen.has(v) {
+          seen[v] = true
+          out.push(v)
+        }
+      }
+    }
+  }
+  // Simple insertion sort (cpuset sizes are small: typically 1..256 cores).
+  i = 1
+  while i < out.size {
+    key = out[i]
+    j = i - 1
+    while j >= 0 && out[j] > key {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+    i = i + 1
+  }
+  out
+}
+
+// Parses a cgroup2 cpu.max value like "25000 100000" into millicores (250).
+// Returns nil for "max" or unparseable values.
+pub fn parse_cpu_max_millicores(raw: String): Int? {
+  s = raw.strip()
+  if s == "max" || s.size == 0 {
+    return nil
+  }
+  parts = s.split(" ")
+  if parts.size < 2 {
+    return nil
+  }
+  quota = if q = parts[0].strip().to_i() { q } else { return nil }
+  period = if p = parts[parts.size - 1].strip().to_i() { p } else { return nil }
+  if quota <= 0 || period <= 0 {
+    return nil
+  }
+  (quota * 1000) / period
+}

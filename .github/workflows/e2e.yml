@@ -1,80 +1,118 @@
-name: E2E Integration Tests (LXC & LVM)
+name: E2E Integration Tests (LXC 7.0, LXCFS 7.0 & LVM Thin-Pool)
 
 on:
-  # 1. Allow maintainers to click "Run workflow" from the Actions tab
-  workflow_dispatch:
-  # 2. Trigger when a maintainer adds a label to a PR
   pull_request:
-    # 'labeled' = runs immediately when you click the label
-    # 'synchronize' = runs when a new commit is pushed to the PR
-    types: [labeled, synchronize, opened, reopened]
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AVANT_VERSION: "v0.88.0"
 
 jobs:
   e2e-tests:
-    # ONLY execute if manually triggered, OR if the label exactly matches 'run-e2e'
-    # Check if manually triggered OR if the PR's array of labels contains 'run-e2e'
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e' ||
-      contains(github.event.pull_request.labels.*.name, 'run-e2e')
-
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
+      - name: Install Avant
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/avant-lang/avant/releases/download/${AVANT_VERSION}/avant-linux-x86_64.tar.gz" -o /tmp/avant.tar.gz
+          mkdir -p /tmp/avant
+          tar -xzf /tmp/avant.tar.gz -C /tmp/avant --strip-components=1
+          echo "/tmp/avant" >> "$GITHUB_PATH"
+          /tmp/avant/avant version
 
-      - name: Install System Dependencies
+      - name: Install LXC 7.0 & LXCFS 7.0 from Airsailer APT Repo
         run: |
           curl -fsSL https://repo.airsailer.io/airsailer-archive-keyring.asc | sudo gpg --dearmor -o /usr/share/keyrings/airsailer-archive-keyring.gpg
           echo "deb [arch=amd64 signed-by=/usr/share/keyrings/airsailer-archive-keyring.gpg] https://repo.airsailer.io $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/airsailer.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y lxc lxc-templates lxcfs lvm2 uidmap
+          sudo apt-get install -y lxc lxc-templates lxcfs lvm2 thin-provisioning-tools fuse3 uidmap
+          sudo systemctl enable --now lxcfs
 
-      - name: Setup LVM Loop Device
+      - name: Verify C ABI compatibility against installed LXC 7.0 headers
         run: |
-          truncate -s 10G /tmp/lvm_disk.img
-          sudo losetup /dev/loop8 /tmp/lvm_disk.img
-          sudo pvcreate /dev/loop8
-          sudo vgcreate vg0 /dev/loop8
-          sudo lvcreate -l 100%FREE --thinpool airsailer vg0
+          test -f /usr/include/lxc/lxccontainer.h
+          gcc -Wall -Wextra -Werror -I/usr/include -Ic tests/c_abi_check.c -o /tmp/c_abi_check
+          /tmp/c_abi_check
 
-      - name: Setup Network Interface (sail0)
+      - name: Setup LVM Loop Thin-Pool (vg/airsailer)
         run: |
-          sudo modprobe ipvlan
+          truncate -s 16G /tmp/lvm_disk.img
+          LOOP=$(sudo losetup -f --show /tmp/lvm_disk.img)
+          sudo pvcreate "$LOOP"
+          sudo vgcreate vg "$LOOP"
+          sudo lvcreate -n airsailer -l 100%FREE --type thin-pool --chunksize 256k -Zn vg
+          sudo lvchange --discards passdown vg/airsailer || true
+          sudo mkdir -p /etc/lxc
+          printf 'lxc.bdev.lvm.vg = vg\nlxc.bdev.lvm.thin_pool = airsailer\n' | sudo tee /etc/lxc/lxc.conf >/dev/null
 
-          # Create a veth pair (full Ethernet devices) to act as a valid IPVLAN parent
-          sudo ip link add sail0 type veth peer name sail0-peer
-          sudo ip link set sail0 up
-          sudo ip link set sail0-peer up
-
-          # Enable IP forwarding (Required by LXC l2proxy)
-          sudo sysctl -w net.ipv4.ip_forward=1
-          sudo sysctl -w net.ipv4.conf.sail0.forwarding=1
-          sudo sysctl -w net.ipv4.conf.all.forwarding=1
-
-      - name: Install Shards
-        run: shards install
-
-      - name: Build E2E Specs
+      - name: Run Live E2E Suite with Coverage & JUnit
         run: |
-          mkdir -p bin
-          crystal build spec/e2e_lifecycle_spec.cr -o bin/e2e_spec
+          set -o pipefail
+          sudo env PATH="/tmp/avant:$PATH" avant test --coverage --coverage-full-lines --junit junit-e2e.xml tests/e2e_live.av | tee /tmp/e2e-cov.txt
+          sudo chown -R "$(id -u):$(id -g)" coverage junit-e2e.xml
+          cp coverage/lcov.info coverage/e2e.lcov
+          {
+            echo "## Sail Containers — Live E2E Coverage"
+            echo '```'
+            grep -A 40 "^---" /tmp/e2e-cov.txt || tail -30 /tmp/e2e-cov.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run E2E Specs
-        run: sudo E2E=true ./bin/e2e_spec
+      - name: Upload E2E coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/e2e.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/e2e.lcov
+          flags: e2e
+          fail_ci_if_error: false
+          disable_search: true
 
-      - name: Dump LXC Diagnostics
+      - name: Upload E2E test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-e2e.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-e2e.xml
+          flags: e2e
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload E2E coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sail-containers-e2e-coverage
+          path: |
+            coverage/e2e.lcov
+            junit-e2e.xml
+            /tmp/e2e-cov.txt
+
+      - name: Dump LXC Diagnostics on Failure
         if: failure()
         run: |
-          echo "=== cgroup controllers ==="
-          cat /sys/fs/cgroup/cgroup.controllers || true
-          cat /sys/fs/cgroup/cgroup.subtree_control || true
-
-          echo -e "\n=== Container Configs ==="
-          sudo find /var/lib/lxc -name "config" -exec sh -c 'echo "--- {} ---"; sudo cat {}; echo' \;
-
-          echo -e "\n=== lxc-checkconfig ==="
-          sudo lxc-checkconfig
+          sudo lvs -a || true
+          mount | grep lxcfs || true
+          sudo lxc-checkconfig || true

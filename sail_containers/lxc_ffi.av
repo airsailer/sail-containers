@@ -1,0 +1,376 @@
+// Safe Avant FFI bindings to c/avant_lxc_shim.c.
+// All potentially slow liblxc / socket / fsync operations are marked `blocking`
+// so they release the Avant runtime thread-pool slot while executing.
+
+import sail_containers.errors { SailError }
+
+lib LxcC {
+  fun avant_lxc_last_err: Ptr(UInt8)
+  fun avant_lxc_str_free(s: Ptr(UInt8))
+  fun avant_lxc_available: Int32
+  fun avant_lxc_version: Ptr(UInt8)?
+  fun avant_lxc_has_api_extension(ext: String): Int32
+  fun avant_lxc_config_item_supported(key: String): Int32
+  fun avant_lxc_validate_name(name: String): Int32
+
+  fun avant_lxc_open(name: String, lxcpath: String): Int
+  fun avant_lxc_close(handle: Int)
+
+  fun avant_lxc_is_defined(handle: Int): Int32
+  fun blocking avant_lxc_is_running(handle: Int): Int32
+  fun blocking avant_lxc_state(handle: Int): Ptr(UInt8)?
+  fun blocking avant_lxc_init_pid(handle: Int): Int
+
+  fun blocking avant_lxc_start(handle: Int): Int32
+  fun blocking avant_lxc_stop(handle: Int): Int32
+  fun blocking avant_lxc_shutdown(handle: Int, timeout_sec: Int32): Int32
+  fun blocking avant_lxc_reboot(handle: Int, timeout_sec: Int32): Int32
+  fun blocking avant_lxc_destroy(handle: Int, with_snapshots: Int32): Int32
+
+  fun blocking avant_lxc_create_download(
+    handle: Int,
+    dist: String,
+    distro_release: String,
+    arch: String,
+    bdevtype: String,
+    vg: String,
+    thinpool: String,
+    fstype: String,
+    fssize_bytes: Int
+  ): Int32
+
+  fun blocking avant_lxc_clone(
+    handle: Int,
+    newname: String,
+    lxcpath: String,
+    bdevtype: String,
+    newsize_bytes: Int,
+    snapshot: Int32
+  ): Int32
+
+  fun blocking avant_lxc_get_cgroup_item(handle: Int, subsys: String): Ptr(UInt8)?
+  fun blocking avant_lxc_set_cgroup_item(handle: Int, subsys: String, value: String): Int32
+  fun blocking avant_lxc_list_defined(lxcpath: String): Ptr(UInt8)?
+
+  fun blocking avant_lxc_attach_exec(
+    handle: Int,
+    program: String,
+    argv_nul: String,
+    argv_nul_len: Int32,
+    argc: Int32
+  ): Int32
+
+  fun blocking avant_lxc_ext4_online_resize(init_pid: Int, lv_path: String): Int32
+  fun blocking avant_lxc_atomic_write_file(path: String, data: String, len: Int, mode: Int32): Int32
+  fun avant_lxc_host_cpu_count: Int32
+  fun avant_lxc_host_mem_mb: Int
+}
+
+pub fn contains_nul(s: String): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    if bs[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
+pub fn last_err: String {
+  s = String.from_c(LxcC.avant_lxc_last_err())
+  if s.size == 0 {
+    return "unknown liblxc error"
+  }
+  s
+}
+
+fn take_owned_str(p: Ptr(UInt8)?): String? {
+  if ptr = p {
+    s = String.from_c(ptr)
+    LxcC.avant_lxc_str_free(ptr)
+    return s
+  }
+  nil
+}
+
+pub fn is_valid_name(name: String): Bool {
+  if contains_nul(name) {
+    return false
+  }
+  LxcC.avant_lxc_validate_name(name) == 1
+}
+
+pub fn liblxc_available: Bool {
+  LxcC.avant_lxc_available() == 1
+}
+
+pub fn liblxc_version: String {
+  if s = take_owned_str(LxcC.avant_lxc_version()) {
+    return s
+  }
+  "unavailable"
+}
+
+pub fn has_api_extension(ext: String): Bool {
+  if contains_nul(ext) {
+    return false
+  }
+  LxcC.avant_lxc_has_api_extension(ext) == 1
+}
+
+pub fn host_cpu_count: Int {
+  LxcC.avant_lxc_host_cpu_count().to_i()
+}
+
+pub fn host_mem_mb: Int {
+  LxcC.avant_lxc_host_mem_mb()
+}
+
+pub fn atomic_write_file(path: String, content: String, mode: Int = 420): Void | SailError {
+  if contains_nul(path) {
+    return SailError.invalid_config("file path contains embedded NUL byte")
+  }
+  rc = LxcC.avant_lxc_atomic_write_file(path, content, content.size, mode.to_i32())
+  if rc != 0 {
+    return SailError.io(last_err())
+  }
+}
+
+pub fn ext4_online_resize(init_pid: Int, lv_path: String): Void | SailError {
+  if contains_nul(lv_path) {
+    return SailError.invalid_config("LV path contains embedded NUL byte")
+  }
+  rc = LxcC.avant_lxc_ext4_online_resize(init_pid, lv_path)
+  if rc != 0 {
+    return SailError.storage(last_err())
+  }
+}
+
+// --- Direct handle-scoped liblxc operations ---
+
+fn open_handle(name: String, lxcpath: String): Int | SailError {
+  if contains_nul(name) || contains_nul(lxcpath) {
+    return SailError.invalid_config("container name or lxcpath contains embedded NUL byte")
+  }
+  h = LxcC.avant_lxc_open(name, lxcpath)
+  if h <= 0 {
+    return SailError.lxc(last_err())
+  }
+  h
+}
+
+pub fn ffi_is_defined(name: String, lxcpath: String): Bool {
+  h = switch open_handle(name, lxcpath) {
+    case id: Int { id }
+    case SailError { return false }
+  }
+  res = LxcC.avant_lxc_is_defined(h) == 1
+  LxcC.avant_lxc_close(h)
+  res
+}
+
+pub fn ffi_is_running(name: String, lxcpath: String): Bool {
+  h = switch open_handle(name, lxcpath) {
+    case id: Int { id }
+    case SailError { return false }
+  }
+  res = LxcC.avant_lxc_is_running(h) == 1
+  LxcC.avant_lxc_close(h)
+  res
+}
+
+pub fn ffi_state(name: String, lxcpath: String): String {
+  h = switch open_handle(name, lxcpath) {
+    case id: Int { id }
+    case SailError { return "UNKNOWN" }
+  }
+  st = take_owned_str(LxcC.avant_lxc_state(h)) ?? "UNKNOWN"
+  LxcC.avant_lxc_close(h)
+  st
+}
+
+pub fn ffi_init_pid(name: String, lxcpath: String): Int {
+  h = switch open_handle(name, lxcpath) {
+    case id: Int { id }
+    case SailError { return -1 }
+  }
+  pid = LxcC.avant_lxc_init_pid(h)
+  LxcC.avant_lxc_close(h)
+  pid
+}
+
+pub fn ffi_create_download(
+  name: String,
+  lxcpath: String,
+  dist: String,
+  distro_release: String,
+  arch: String,
+  bdevtype: String,
+  vg: String,
+  thinpool: String,
+  fstype: String,
+  fssize_bytes: Int
+): Void | SailError {
+  if contains_nul(dist) || contains_nul(distro_release) || contains_nul(arch) ||
+  contains_nul(bdevtype) || contains_nul(vg) || contains_nul(thinpool) || contains_nul(fstype) {
+    return SailError.invalid_config("create parameters must not contain embedded NUL bytes")
+  }
+  h = open_handle(name, lxcpath)?
+  rc = LxcC.avant_lxc_create_download(
+    h, dist, distro_release, arch, bdevtype, vg, thinpool, fstype, fssize_bytes
+  )
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_clone(
+  source_name: String,
+  dest_name: String,
+  lxcpath: String,
+  bdevtype: String,
+  newsize_bytes: Int,
+  snapshot: Bool
+): Void | SailError {
+  if contains_nul(dest_name) || contains_nul(bdevtype) {
+    return SailError.invalid_config("clone parameters must not contain embedded NUL bytes")
+  }
+  h = open_handle(source_name, lxcpath)?
+  snap_flag = if snapshot { 1.to_i32() } else { 0.to_i32() }
+  rc = LxcC.avant_lxc_clone(h, dest_name, lxcpath, bdevtype, newsize_bytes, snap_flag)
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_start(name: String, lxcpath: String): Void | SailError {
+  h = open_handle(name, lxcpath)?
+  rc = LxcC.avant_lxc_start(h)
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_stop(name: String, lxcpath: String): Void | SailError {
+  h = open_handle(name, lxcpath)?
+  rc = LxcC.avant_lxc_stop(h)
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_shutdown(name: String, lxcpath: String, timeout_sec: Int): Void | SailError {
+  h = open_handle(name, lxcpath)?
+  rc = LxcC.avant_lxc_shutdown(h, timeout_sec.to_i32())
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_reboot(name: String, lxcpath: String, timeout_sec: Int): Void | SailError {
+  h = open_handle(name, lxcpath)?
+  rc = LxcC.avant_lxc_reboot(h, timeout_sec.to_i32())
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_destroy(name: String, lxcpath: String, with_snapshots: Bool): Void | SailError {
+  h = open_handle(name, lxcpath)?
+  flag = if with_snapshots { 1.to_i32() } else { 0.to_i32() }
+  rc = LxcC.avant_lxc_destroy(h, flag)
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_get_cgroup_item(name: String, lxcpath: String, subsys: String): String | SailError {
+  if contains_nul(subsys) {
+    return SailError.invalid_config("cgroup subsystem contains embedded NUL byte")
+  }
+  h = open_handle(name, lxcpath)?
+  val = take_owned_str(LxcC.avant_lxc_get_cgroup_item(h, subsys))
+  err_msg = if _ = val { "" } else { last_err() }
+  LxcC.avant_lxc_close(h)
+  if v = val {
+    return v
+  }
+  SailError.lxc(err_msg)
+}
+
+pub fn ffi_set_cgroup_item(name: String, lxcpath: String, subsys: String, value: String): Void | SailError {
+  if contains_nul(subsys) || contains_nul(value) {
+    return SailError.invalid_config("cgroup key or value contains embedded NUL byte")
+  }
+  h = open_handle(name, lxcpath)?
+  rc = LxcC.avant_lxc_set_cgroup_item(h, subsys, value)
+  err_msg = if rc != 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc != 0 {
+    return SailError.lxc(err_msg)
+  }
+}
+
+pub fn ffi_list_defined(lxcpath: String): Array(String) | SailError {
+  if contains_nul(lxcpath) {
+    return SailError.invalid_config("lxcpath contains embedded NUL byte")
+  }
+  raw = if s = take_owned_str(LxcC.avant_lxc_list_defined(lxcpath)) {
+    s
+  } else {
+    return SailError.lxc(last_err())
+  }
+  out: Array(String) = []
+  if raw.size == 0 {
+    return out
+  }
+  for line in raw.split("\n") {
+    s = line.strip()
+    if s.size > 0 {
+      out.push(s)
+    }
+  }
+  out
+}
+
+pub fn ffi_exec(name: String, lxcpath: String, program: String, args: Array(String)): Int | SailError {
+  if program.size == 0 || contains_nul(program) {
+    return SailError.invalid_config("exec program must be non-empty and contain no NUL bytes")
+  }
+  for a in args {
+    if contains_nul(a) {
+      return SailError.invalid_config("exec argument must not contain embedded NUL bytes")
+    }
+  }
+  h = open_handle(name, lxcpath)?
+  buf = Buf.new()
+  buf.push_str(program)
+  buf.push_byte(0)
+  for a in args {
+    buf.push_str(a)
+    buf.push_byte(0)
+  }
+  packed = buf.to_s()
+  argc = 1 + args.size
+  rc = LxcC.avant_lxc_attach_exec(h, program, packed, packed.size.to_i32(), argc.to_i32())
+  err_msg = if rc < 0 { last_err() } else { "" }
+  LxcC.avant_lxc_close(h)
+  if rc < 0 {
+    return SailError.lxc(err_msg)
+  }
+  rc.to_i()
+}
