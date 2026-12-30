@@ -672,6 +672,40 @@ fn main {
       case ContainerInfo { t.fail("expected start failure") }
     }
 
+    // 10. Client.start and Client.stop are idempotent
+    fake3 = FakeLxcState.new(dir)
+    c3 = Client.create(
+      ClientConfig { lxc_base_path: dir, total_cores: 4, total_ram_mb: 4096 },
+      fake3.to_driver(),
+      StorageDriver.dir(),
+      nil,
+      LxcfsChecker.new(() { LxcfsHealth { healthy: true, mount_path: "/var/lib/lxcfs", hook_present: true, detail: "ok" } })
+    )
+    switch c3.create(ContainerSpec {
+      name: "idem-ct",
+      template: "debian",
+      distro_release: "trixie",
+      cpu: CpuSpec.exclusive(1),
+      ram_mb: 512,
+      autostart: true
+    }) {
+      case ContainerInfo {
+        switch c3.start("idem-ct") {
+          case SailError { t.fail("idempotent start on running container must succeed") }
+          else { t.check(true, "idempotent start succeeded") }
+        }
+        switch c3.stop("idem-ct") {
+          case SailError { t.fail("stop on running container must succeed") }
+          else { t.check(true, "stop succeeded") }
+        }
+        switch c3.stop("idem-ct") {
+          case SailError { t.fail("idempotent stop on stopped container must succeed") }
+          else { t.check(true, "idempotent stop succeeded") }
+        }
+      }
+      case err: SailError { t.fail("create failed: ${err.message()}") }
+    }
+
     cleanup_dir(dir)
     nil
   })

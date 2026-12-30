@@ -104,11 +104,17 @@ pub class Client {
   pub fn start(name: String): Void | SailError {
     self.ensure_exists(name)?
     enforce_lxcfs_policy(self.config.lxcfs_policy, self.lxcfs)?
+    if self.driver.is_running(name) {
+      return
+    }
     self.driver.start(name)
   }
 
   pub fn stop(name: String): Void | SailError {
     self.ensure_exists(name)?
+    if !self.driver.is_running(name) {
+      return
+    }
     self.driver.stop(name)
   }
 
