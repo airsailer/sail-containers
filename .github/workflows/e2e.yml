@@ -24,10 +24,11 @@ jobs:
 
       - name: Install Avant
         run: |
-          curl -fsSL "https://github.com/avant-lang/avant/releases/download/${AVANT_VERSION}/avant-${AVANT_VERSION}-linux-x86_64.tar.gz" -o /tmp/avant.tar.gz
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/avant-lang/avant/releases/download/${AVANT_VERSION}/avant-linux-x86_64.tar.gz" -o /tmp/avant.tar.gz
           mkdir -p /tmp/avant
           tar -xzf /tmp/avant.tar.gz -C /tmp/avant --strip-components=1
-          echo "/tmp/avant/bin" >> "$GITHUB_PATH"
+          echo "/tmp/avant" >> "$GITHUB_PATH"
+          /tmp/avant/avant version
 
       - name: Install LXC 7.0 & LXCFS 7.0 from Airsailer APT Repo
         run: |
