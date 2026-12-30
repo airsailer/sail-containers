@@ -1,0 +1,131 @@
+// Live E2E validation program for sail-containers on a real LXC 7.0 + LXCFS 7.0 + LVM thin-pool host.
+// Build with: avant compile tests/e2e_live.av /tmp/sail_e2e_live --release --cpu=baseline
+
+import sail_containers {
+  Client,
+  ClientConfig,
+  ContainerInfo,
+  ContainerSpec,
+  ContainerStats,
+  CpuSpec,
+  LxcfsPolicy,
+  Network,
+  NetworkMode,
+  SailError,
+  StorageMode,
+  has_api_extension,
+  liblxc_available,
+  liblxc_version
+}
+
+fn die(msg: String) {
+  puts("FAIL: ${msg}")
+  exit(1)
+}
+
+fn main {
+  puts("=== Sail Containers Live E2E ===")
+  if !liblxc_available() {
+    die("liblxc.so.1 not available")
+  }
+  puts("liblxc version: ${liblxc_version()}")
+  puts("ext network_ipvlan: ${has_api_extension("network_ipvlan")}")
+  puts("ext network_l2proxy: ${has_api_extension("network_l2proxy")}")
+  puts("ext cgroup2: ${has_api_extension("cgroup2")}")
+  puts("ext reboot2: ${has_api_extension("reboot2")}")
+
+  cfg = ClientConfig {
+    storage_mode: StorageMode.lvm_thin,
+    lvm_vg: "vg",
+    lvm_thinpool: "airsailer",
+    lxcfs_policy: LxcfsPolicy.required,
+    reserved_cores: 1,
+    shared_pool_cores: 2,
+    reserved_ram_mb: 1024
+  }
+  client = Client.create(cfg)
+  hs = client.host_status()
+  puts("lxcfs healthy: ${hs.lxcfs.healthy} (${hs.lxcfs.detail})")
+  if !hs.lxcfs.healthy {
+    die("LXCFS must be healthy")
+  }
+  if tp = hs.thin_pool {
+    puts("thinpool ${tp.vg}/${tp.pool}: size=${tp.size_bytes} data=${tp.data_percent}% meta=${tp.metadata_percent}%")
+  } else {
+    die("thinpool vg/airsailer not detected")
+  }
+
+  ct_name = "sail-e2e-live"
+  // Clean up any leftover from an interrupted prior run.
+  if client.driver.is_defined(ct_name) {
+    _ = client.destroy(ct_name, true)
+  }
+
+  spec = ContainerSpec {
+    name: ct_name,
+    template: "debian",
+    distro_release: "trixie",
+    arch: "amd64",
+    cpu: CpuSpec.shared(1, 250),
+    ram_mb: 512,
+    disk_gb: 5,
+    networks: [
+      Network {
+        mode: NetworkMode.veth_routed,
+        ip: "10.99.0.10/32",
+        gateway: "10.99.0.1",
+        name: "eth0"
+      }
+    ],
+    autostart: true
+  }
+
+  puts("Creating and starting ${ct_name} (LVM thin 5G, 0.25 CPU, 512M RAM)...")
+  ci = switch client.create(spec) {
+    case info: ContainerInfo { info }
+    case err: SailError {
+      die("create failed: ${err.message()}")
+      return
+    }
+  }
+  puts("Created: state=${ci.state} pid=${ci.pid} cpus=${ci.cpus ?? ""} cpu_max=${ci.cpu_max ?? ""} ram=${ci.ram ?? ""}")
+
+  st = switch client.stats(ct_name) {
+    case s: ContainerStats { s }
+    case err: SailError {
+      _ = client.destroy(ct_name, true)
+      die("stats failed: ${err.message()}")
+      return
+    }
+  }
+  puts("Live stats: running=${st.running} mem=${st.memory_current_bytes} pids=${st.pids_current} cpu_usec=${st.cpu_usage_usec}")
+
+  puts("Testing LIVE online ext4 resize (5G -> 8G) via EXT4_IOC_RESIZE_FS...")
+  switch client.resize_disk(ct_name, 8, "ext4") {
+    case err: SailError {
+      _ = client.destroy(ct_name, true)
+      die("online resize failed: ${err.message()}")
+    }
+    else {
+      puts("Online ext4 resize 5G -> 8G SUCCEEDED!")
+    }
+  }
+
+  puts("Running command inside live container via liblxc attach_run_wait...")
+  rc = switch client.exec(ct_name, "/bin/sh", ["-c", "df -h / && head -n 2 /proc/meminfo && nproc"]) {
+    case code: Int { code }
+    case err: SailError {
+      _ = client.destroy(ct_name, true)
+      die("exec failed: ${err.message()}")
+      return
+    }
+  }
+  puts("exec exit code: ${rc}")
+
+  puts("Destroying ${ct_name}...")
+  switch client.destroy(ct_name, true) {
+    case err: SailError { die("destroy failed: ${err.message()}") }
+    else { puts("Destroyed cleanly!") }
+  }
+  puts("=== LIVE E2E PASSED ===")
+}

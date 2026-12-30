@@ -411,6 +411,9 @@ int32_t avant_lxc_stop(int64_t handle) {
     struct lxc_container *c = handle_acquire(handle, &idx);
     if (!c) return -1;
     bool ok = c->stop(c);
+    if (ok && c->wait) {
+        (void)c->wait(c, "STOPPED", 30);
+    }
     if (!ok) {
         set_err("lxc stop failed for '%s': %s (err=%d)",
                 c->name ? c->name : "?",
@@ -465,6 +468,13 @@ int32_t avant_lxc_destroy(int64_t handle, int32_t with_snapshots) {
     bool ok = false;
     if (with_snapshots && c->destroy_with_snapshots) {
         ok = c->destroy_with_snapshots(c);
+        if (!ok) {
+            /* Some LXC builds return false from snapshot_destroy_all when no
+             * snapshots directory exists; fall back to plain destroy after a
+             * brief pause for udev/LVM release. */
+            usleep(100000);
+            ok = c->destroy(c);
+        }
     } else {
         ok = c->destroy(c);
     }
