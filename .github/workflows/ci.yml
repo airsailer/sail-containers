@@ -43,7 +43,8 @@ jobs:
 
       - name: Run Avant unit & integration tests with coverage
         run: |
-          avant test --coverage --coverage-full-lines tests/test_sail_containers.av | tee /tmp/avant-cov.txt
+          avant test --coverage --coverage-full-lines --junit junit-unit.xml tests/test_sail_containers.av | tee /tmp/avant-cov.txt
+          cp coverage/lcov.info coverage/unit.lcov
           {
             echo "## Sail Containers — Avant Test Coverage"
             echo '```'
@@ -70,12 +71,48 @@ jobs:
       - name: Verify release binary compilation
         run: avant compile tests/e2e_live.av /tmp/sail_e2e_live --release --cpu=baseline
 
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/unit.lcov
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload C shim coverage to Codecov (soft)
+        if: always() && hashFiles('avant_lxc_shim.c.gcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: avant_lxc_shim.c.gcov
+          flags: c-shim
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-unit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-unit.xml
+          flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@v4
         with:
           name: sail-containers-coverage
           path: |
-            coverage/lcov.info
+            coverage/unit.lcov
+            junit-unit.xml
+            avant_lxc_shim.c.gcov
             /tmp/avant-cov.txt
             /tmp/c-cov.txt
 
