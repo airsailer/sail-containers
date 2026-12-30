@@ -1,0 +1,680 @@
+import sail_containers {
+  Allocation,
+  Client,
+  ClientConfig,
+  CommandRunner,
+  ContainerInfo,
+  ContainerSpec,
+  ContainerStats,
+  CpuSpec,
+  ErrorKind,
+  LxcConfigEditor,
+  LxcDriver,
+  LxcfsChecker,
+  LxcfsHealth,
+  LxcfsPolicy,
+  Network,
+  NetworkMode,
+  ResourceManager,
+  SailError,
+  StorageDriver,
+  StorageMode,
+  ThinPoolInfo,
+  bootstrap_allocations,
+  check_host_lxcfs,
+  enforce_lxcfs_policy,
+  format_ram_mb,
+  has_lxcfs_mount,
+  is_valid_name,
+  parse_cpu_max_millicores,
+  parse_cpu_usage_usec,
+  parse_cpuset,
+  parse_lv_size_json,
+  parse_ram_mb,
+  parse_thin_pool_json
+}
+import std.fs
+import std.process
+import std.testing
+
+fn make_temp_dir(prefix: String): String {
+  base = "/tmp/sail-test-${prefix}-${now_ms()}"
+  _ = fs.make_dir(base)
+  base
+}
+
+fn cleanup_dir(dir: String) {
+  _ = fs.remove_dir_all(dir)
+}
+
+class FakeLxcState {
+  pub defined: Hash(String, Bool)
+  pub running: Hash(String, Bool)
+  pub pids: Hash(String, Int)
+  pub fail_create: Bool
+  pub fail_start: Bool
+  pub calls: Array(String)
+  pub base_path: String
+
+  pub fn initialize(self.base_path) {
+    self.defined = Hash(String, Bool).new()
+    self.running = Hash(String, Bool).new()
+    self.pids = Hash(String, Int).new()
+    self.fail_create = false
+    self.fail_start = false
+    self.calls = []
+  }
+
+  pub fn to_driver: LxcDriver {
+    st = self
+    LxcDriver.new(
+      () { true },
+      () { "7.0.0-fake" },
+      (name) { st.defined.has(name) },
+      (name) { st.running[name] ?? false },
+      (name) { if st.running[name] ?? false { "RUNNING" } else { "STOPPED" } },
+      (name) { st.pids[name] ?? -1 },
+      (name, dist, rel, arch, bdev, vg, tp, fstype, sz) {
+        st.calls.push("create:${name}:${dist}:${rel}:${arch}:${bdev}:${vg}:${tp}:${fstype}:${sz}")
+        if st.fail_create {
+          return SailError.lxc("simulated create failure")
+        }
+        st.defined[name] = true
+        st.running[name] = false
+        _ = fs.make_dir("${st.base_path}/${name}")
+        _ = fs.write("${st.base_path}/${name}/config", "lxc.rootfs.path = lvm:/dev/${vg}/${name}\n")
+      },
+      (src, dst, bdev, sz, snap) {
+        st.calls.push("clone:${src}:${dst}:${bdev}:${sz}:${snap}")
+        if st.fail_create {
+          return SailError.lxc("simulated clone failure")
+        }
+        st.defined[dst] = true
+        st.running[dst] = false
+        _ = fs.make_dir("${st.base_path}/${dst}")
+        _ = fs.write("${st.base_path}/${dst}/config", "lxc.rootfs.path = dir:${st.base_path}/${dst}/rootfs\n")
+      },
+      (name) {
+        st.calls.push("start:${name}")
+        if st.fail_start {
+          return SailError.lxc("simulated start failure")
+        }
+        st.running[name] = true
+        st.pids[name] = 4242
+      },
+      (name) {
+        st.calls.push("stop:${name}")
+        st.running[name] = false
+        st.pids[name] = -1
+      },
+      (name, timeout) {
+        st.calls.push("shutdown:${name}:${timeout}")
+        st.running[name] = false
+        st.pids[name] = -1
+      },
+      (name, timeout) {
+        st.calls.push("reboot:${name}:${timeout}")
+        st.running[name] = true
+      },
+      (name, with_snaps) {
+        st.calls.push("destroy:${name}:${with_snaps}")
+        st.defined.delete(name)
+        st.running.delete(name)
+        st.pids.delete(name)
+        _ = fs.remove_dir_all("${st.base_path}/${name}")
+      },
+      (_name, subsys) {
+        if subsys == "memory.current" { return "134217728\n" }
+        if subsys == "memory.max" { return "536870912\n" }
+        if subsys == "pids.current" { return "17\n" }
+        if subsys == "cpu.stat" { return "usage_usec 987654\nuser_usec 500000\n" }
+        SailError.lxc("unknown subsys")
+      },
+      (_name, _sub, _val) { },
+      () {
+        names: Array(String) = []
+        for k, _ in st.defined {
+          names.push(k)
+        }
+        names
+      },
+      (name, prog, args) {
+        st.calls.push("exec:${name}:${prog}:${args.join(",")}")
+        0
+      }
+    )
+  }
+}
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("models: RAM parsing, formatting, CpuSpec, name validation", () {
+    switch parse_ram_mb("512") {
+      case n: Int { t.check_eq(n, 512, "parse 512") }
+      case SailError { t.fail("expected 512") }
+    }
+    switch parse_ram_mb("4G") {
+      case n: Int { t.check_eq(n, 4096, "parse 4G") }
+      case SailError { t.fail("expected 4096") }
+    }
+    switch parse_ram_mb("2048K") {
+      case n: Int { t.check_eq(n, 2, "parse 2048K") }
+      case SailError { t.fail("expected 2") }
+    }
+    switch parse_ram_mb("1T") {
+      case n: Int { t.check_eq(n, 1048576, "parse 1T") }
+      case SailError { t.fail("expected 1048576") }
+    }
+    switch parse_ram_mb("0M") {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "0M invalid") }
+      case Int { t.fail("expected invalid_config") }
+    }
+    switch parse_ram_mb("10X") {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "10X invalid") }
+      case Int { t.fail("expected invalid_config") }
+    }
+
+    t.check_eq(format_ram_mb(512), "512M", "fmt 512M")
+    t.check_eq(format_ram_mb(2048), "2G", "fmt 2G")
+    t.check_eq(format_ram_mb(1536), "1536M", "fmt 1536M")
+
+    t.check_eq(CpuSpec.exclusive(2).cpu_max_directive(), "max", "exclusive cpu.max")
+    t.check_eq(CpuSpec.shared(1, 250).cpu_max_directive(), "25000 100000", "0.25 cpu.max")
+    t.check_eq(CpuSpec.shared(2, 500).cpu_max_directive(), "50000 100000", "2x0.25 cpu.max")
+
+    t.check(is_valid_name("web-01.prod"), "valid name")
+    t.check(!is_valid_name("../evil"), "reject traversal")
+    t.check(!is_valid_name(".hidden"), "reject dot prefix")
+    t.check(!is_valid_name("-bad"), "reject dash prefix")
+    t.check(!is_valid_name(""), "reject empty")
+  })
+
+  t.test("resource_manager: exclusive no-overprovisioning, headroom, and shared pool", () {
+    // 8 total cores: [0] reserved for host, [1..5] exclusive (5 cores), [6..7] shared (2 cores)
+    rm = ResourceManager.create(8, 16384, 1, 2, 100, 2048)
+
+    a1 = switch rm.allocate("db-1", CpuSpec.exclusive(3), 4096) {
+      case a: Allocation { a }
+      case err: SailError {
+        t.fail(err.message())
+        return nil
+      }
+    }
+    t.check_eq(a1.cpuset_string(), "1,2,3", "db-1 cores")
+    t.check(!a1.shared, "db-1 exclusive")
+
+    a2 = switch rm.allocate("app-1", CpuSpec.exclusive(2), 4096) {
+      case a: Allocation { a }
+      case err: SailError {
+        t.fail(err.message())
+        return nil
+      }
+    }
+    t.check_eq(a2.cpuset_string(), "4,5", "app-1 cores")
+
+    // Must reject exclusive over-provisioning without touching shared or reserved cores
+    switch rm.allocate("app-2", CpuSpec.exclusive(1), 1024) {
+      case err: SailError { t.check(err.kind == ErrorKind.resource_exhausted, "exclusive exhausted") }
+      case Allocation { t.fail("must reject exclusive over-provisioning") }
+    }
+
+    // Shared allocations use ONLY cores 6 and 7:
+    // $10/m plan: 0.25 of 1 CPU
+    s1 = switch rm.allocate("small-1", CpuSpec.shared(1, 250), 512) {
+      case a: Allocation { a }
+      case err: SailError {
+        t.fail(err.message())
+        return nil
+      }
+    }
+    t.check_eq(s1.cpuset_string(), "6", "small-1 shared core")
+    t.check(s1.shared, "small-1 shared flag")
+
+    // $20/m plan: 2 vCPUs at 0.25 each = 500m total across 2 shared cores
+    s2 = switch rm.allocate("small-2", CpuSpec.shared(2, 500), 1024) {
+      case a: Allocation { a }
+      case err: SailError {
+        t.fail(err.message())
+        return nil
+      }
+    }
+    s2_ids = s2.core_ids()
+    t.check_eq(s2_ids.size, 2, "small-2 2 shared cores")
+    t.check(s2_ids[0] >= 6 && s2_ids[1] >= 6, "small-2 only in shared pool")
+
+    // RAM exhaustion check (16384 - 2048 reserved - 9728 used = 4608 left)
+    switch rm.allocate("small-big-ram", CpuSpec.shared(1, 250), 5000) {
+      case err: SailError { t.check(err.kind == ErrorKind.resource_exhausted, "RAM exhausted") }
+      case Allocation { t.fail("must reject RAM over-provisioning") }
+    }
+
+    cap = rm.capacity()
+    t.check_eq(cap.exclusive_used_cores, 5, "exclusive used")
+    t.check_eq(cap.shared_used_millicores, 750, "shared used millicores")
+    t.check_eq(cap.shared_capacity_millicores, 2000, "shared capacity millicores")
+
+    // Release db-1 and confirm exclusive cores 1,2,3 become available again
+    rm.release_allocation("db-1")
+    a3 = switch rm.allocate("db-2", CpuSpec.exclusive(2), 2048) {
+      case a: Allocation { a }
+      case err: SailError {
+        t.fail(err.message())
+        return nil
+      }
+    }
+    t.check_eq(a3.cpuset_string(), "1,2", "reclaimed cores")
+  })
+
+  t.test("resource_manager: cpuset & cpu.max parsers", () {
+    c1 = parse_cpuset("0,1,4-6")
+    t.check_eq(c1.size, 5, "cpuset count")
+    t.check_eq(c1[0], 0, "cpuset[0]")
+    t.check_eq(c1[2], 4, "cpuset[2]")
+    t.check_eq(c1[4], 6, "cpuset[4]")
+
+    t.check_nil(parse_cpu_max_millicores("max"), "max is nil")
+    t.check_eq(parse_cpu_max_millicores("25000 100000") ?? 0, 250, "250m")
+    t.check_eq(parse_cpu_max_millicores("50000 100000") ?? 0, 500, "500m")
+  })
+
+  t.test("config_editor & state_bootstrapper: atomic hybrid round-trip", () {
+    dir = make_temp_dir("cfg")
+    ct_dir = "${dir}/web-01"
+    _ = fs.make_dir(ct_dir)
+    cfg_path = "${ct_dir}/config"
+    _ = fs.write(cfg_path, "lxc.rootfs.path = lvm:/dev/vg/web-01\nlxc.include = /usr/share/lxc/config/common.conf\nlxc.mount.entry = /srv/data mnt/data none bind,create=dir 0 0\nlxc.net.0.type = empty\n")
+
+    ed = switch LxcConfigEditor.load(cfg_path) {
+      case e: LxcConfigEditor { e }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    ed.set("lxc.uts.name", "web-01")
+    ed.set("lxc.cgroup2.cpuset.cpus", "2,3")
+    ed.set("lxc.cgroup2.cpu.max", "max")
+    ed.set("lxc.cgroup2.memory.max", "2G")
+    ed.set_networks([
+      Network { mode: NetworkMode.ipvlan_l3s, link: "enp1s0", ip: "10.0.0.10/23", l2proxy: true },
+      Network { mode: NetworkMode.veth_routed, ip: "10.0.2.10/32", gateway: "10.0.2.1", name: "eth1", mtu: 9000 }
+    ])
+    ed.ensure_common_include()
+    switch ed.save() {
+      case err: SailError { t.fail(err.message()) }
+      else { }
+    }
+
+    ed2 = switch LxcConfigEditor.load(cfg_path) {
+      case e: LxcConfigEditor { e }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    t.check_eq(ed2.get("lxc.uts.name") ?? "", "web-01", "uts name")
+    t.check_eq(ed2.get_custom_value("lxc.rootfs.path") ?? "", "lvm:/dev/vg/web-01", "preserved rootfs")
+    t.check(ed2.has_custom_line("lxc.mount.entry = /srv/data"), "preserved mount entry")
+    nets = ed2.parse_networks()
+    t.check_eq(nets.size, 2, "2 networks")
+    t.check_eq(nets[0].ip, "10.0.0.10/23", "net0 ip")
+    t.check(nets[0].mode == NetworkMode.ipvlan_l3s, "net0 ipvlan")
+    t.check_eq(nets[1].ip, "10.0.2.10/32", "net1 ip")
+    t.check(nets[1].mode == NetworkMode.veth_routed, "net1 veth")
+    t.check_eq(nets[1].mtu, 9000, "net1 mtu")
+
+    boot = bootstrap_allocations(dir)
+    t.check(boot.has("web-01"), "bootstrapped web-01")
+    if a = boot["web-01"] {
+      t.check_eq(a.cpuset_string(), "2,3", "bootstrapped cpus")
+      t.check_eq(a.ram_mb, 2048, "bootstrapped ram")
+      t.check(!a.shared, "bootstrapped exclusive")
+    }
+    cleanup_dir(dir)
+    nil
+  })
+
+  t.test("lxcfs: mount parsing, host check, and policy enforcement", () {
+    t.check(has_lxcfs_mount("lxcfs /var/lib/lxcfs fuse.lxcfs rw,nosuid,nodev 0 0\n", "/var/lib/lxcfs"), "mount present")
+    t.check(!has_lxcfs_mount("tmpfs /run tmpfs rw 0 0\n", "/var/lib/lxcfs"), "mount absent")
+
+    dir = make_temp_dir("lxcfs")
+    mp = "${dir}/lxcfs"
+    _ = fs.make_dir(mp)
+    _ = fs.make_dir("${mp}/proc")
+    _ = fs.write("${mp}/proc/meminfo", "MemTotal: 524288 kB\n")
+    mounts = "${dir}/mounts"
+    _ = fs.write(mounts, "lxcfs ${mp} fuse.lxcfs rw 0 0\n")
+    conf = "${dir}/00-lxcfs.conf"
+    hook = "${dir}/lxc.mount.hook"
+    _ = fs.write(conf, "lxc.hook.mount = ${hook}\n")
+    _ = fs.write(hook, "#!/bin/sh\n")
+
+    h_ok = check_host_lxcfs(mp, mounts, conf, hook)
+    t.check(h_ok.healthy, "lxcfs healthy")
+    t.check(h_ok.hook_present, "hook present")
+
+    h_no_hook = check_host_lxcfs(mp, mounts, conf, "${dir}/missing.hook")
+    t.check(!h_no_hook.healthy, "missing hook unhealthy")
+
+    unhealthy_checker = LxcfsChecker.new(() { h_no_hook })
+    switch enforce_lxcfs_policy(LxcfsPolicy.required, unhealthy_checker) {
+      case err: SailError { t.check(err.kind == ErrorKind.lxcfs_unavailable, "required fails unhealthy") }
+      else { t.fail("expected lxcfs_unavailable when policy is required") }
+    }
+    switch enforce_lxcfs_policy(LxcfsPolicy.optional, unhealthy_checker) {
+      case SailError { t.fail("optional policy should allow unhealthy lxcfs") }
+      else { }
+    }
+    cleanup_dir(dir)
+    nil
+  })
+
+  t.test("storage: lvs JSON parsing and LVM online/offline resize", () {
+    tp_json = "{\"report\":[{\"lv\":[{\"lv_name\":\"airsailer\",\"vg_name\":\"vg\",\"lv_size\":\"429496729600\",\"data_percent\":\"12.50\",\"metadata_percent\":\"1.25\"}]}]}"
+    tp = switch parse_thin_pool_json(tp_json, "vg", "airsailer") {
+      case info: ThinPoolInfo { info }
+      case err: SailError {
+        t.fail(err.message())
+        return nil
+      }
+    }
+    t.check_eq(tp.size_bytes, 429496729600, "thinpool size")
+    t.check(tp.data_percent > 12.0 && tp.data_percent < 13.0, "data_percent")
+
+    cmds: Array(String) = []
+    ioctl_calls: Array(String) = []
+    runner = CommandRunner.new((prog, args) {
+      cmds.push("${prog} ${args.join(" ")}")
+      if prog == "lvs" {
+        return process.Output.new(0, "{\"report\":[{\"lv\":[{\"lv_size\":\"10737418240\"}]}]}", "")
+      }
+      process.Output.new(0, "", "")
+    })
+    stg = StorageDriver.lvm_thin("vg", "airsailer", runner, (pid, dev) {
+      ioctl_calls.push("${pid}:${dev}")
+    })
+
+    // Online ext4 expand (10G -> 20G): must run lvextend + native ioctl, NOT resize2fs
+    switch stg.resize_disk("web-01", 20, true, 1234, "ext4") {
+      case err: SailError { t.fail(err.message()) }
+      else { }
+    }
+    t.check_eq(ioctl_calls.size, 1, "ioctl called once")
+    t.check_eq(ioctl_calls[0], "1234:/dev/vg/web-01", "ioctl args")
+
+    // Shrink while running must be blocked
+    switch stg.resize_disk("web-01", 5, true, 1234, "ext4") {
+      case err: SailError { t.check(err.kind == ErrorKind.storage_error, "shrink running blocked") }
+      else { t.fail("shrink while running must fail") }
+    }
+
+    // Offline shrink (10G -> 5G): e2fsck -> resize2fs -> lvreduce
+    cmds = []
+    switch stg.resize_disk("web-01", 5, false, -1, "ext4") {
+      case err: SailError { t.fail(err.message()) }
+      else { }
+    }
+    t.check_eq(cmds.size, 4, "4 commands for offline shrink")
+    t.check(cmds[1].starts_with("e2fsck"), "step 1 e2fsck")
+    t.check(cmds[2].starts_with("resize2fs"), "step 2 resize2fs")
+    t.check(cmds[3].starts_with("lvreduce"), "step 3 lvreduce")
+
+    // Dir storage rejects resize
+    switch StorageDriver.dir().resize_disk("web-01", 20, false, -1, "ext4") {
+      case err: SailError { t.check(err.kind == ErrorKind.storage_error, "dir resize rejected") }
+      else { t.fail("dir storage should reject resize") }
+    }
+  })
+
+  t.test("client: full lifecycle, rollback, fractional CPU, and telemetry", () {
+    dir = make_temp_dir("client")
+    fake = FakeLxcState.new(dir)
+    healthy_lxcfs = LxcfsChecker.new(() {
+      LxcfsHealth { healthy: true, mount_path: "/var/lib/lxcfs", hook_present: true, detail: "ok" }
+    })
+    cfg = ClientConfig {
+      lxc_base_path: dir,
+      storage_mode: StorageMode.dir,
+      lxcfs_policy: LxcfsPolicy.required,
+      total_cores: 8,
+      reserved_cores: 1,
+      shared_pool_cores: 2,
+      total_ram_mb: 8192,
+      reserved_ram_mb: 1024
+    }
+    client = Client.create(cfg, fake.to_driver(), StorageDriver.dir(), nil, healthy_lxcfs)
+
+    spec = ContainerSpec {
+      name: "api-01",
+      template: "debian",
+      distro_release: "trixie",
+      cpu: CpuSpec.exclusive(2),
+      ram_mb: 1024,
+      disk_gb: 20,
+      networks: [Network { link: "enp1s0", ip: "10.0.0.20/23" }],
+      autostart: true
+    }
+    ci = switch client.create(spec) {
+      case info: ContainerInfo { info }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    t.check_eq(ci.name, "api-01", "ci name")
+    t.check_eq(ci.state, "RUNNING", "ci running")
+    t.check_eq(ci.cpus ?? "", "1,2", "ci cpus")
+    t.check_eq(ci.cpu_max ?? "", "max", "ci cpu_max")
+    t.check_eq(ci.ram ?? "", "1G", "ci ram")
+
+    // Fractional shared CPU container ($20/mo: 2 x 0.25 = 500m)
+    small_spec = ContainerSpec {
+      name: "micro-01",
+      template: "debian",
+      distro_release: "trixie",
+      cpu: CpuSpec.shared(2, 500),
+      ram_mb: 512,
+      disk_gb: 10,
+      autostart: false
+    }
+    sm = switch client.create(small_spec) {
+      case info: ContainerInfo { info }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    t.check_eq(sm.state, "STOPPED", "sm stopped")
+    t.check_eq(sm.cpu_max ?? "", "50000 100000", "sm cpu_max")
+
+    st = switch client.stats("api-01") {
+      case s: ContainerStats { s }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    t.check(st.running, "stats running")
+    t.check_eq(st.memory_current_bytes, 134217728, "mem current")
+    t.check_eq(st.pids_current, 17, "pids current")
+    t.check_eq(st.cpu_usage_usec, 987654, "cpu usec")
+
+    // Rollback on driver failure releases resources
+    fake.fail_create = true
+    switch client.create(ContainerSpec {
+      name: "will-fail",
+      template: "debian",
+      distro_release: "trixie",
+      cpu: CpuSpec.exclusive(1),
+      ram_mb: 512
+    }) {
+      case SailError { t.check(!client.resources.has_allocation("will-fail"), "rollback released") }
+      case ContainerInfo { t.fail("expected simulated failure") }
+    }
+    fake.fail_create = false
+
+    // Destroy running container without force fails; with force succeeds & frees resources
+    switch client.destroy("api-01", false) {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "destroy running blocked") }
+      else { t.fail("destroy running without force must fail") }
+    }
+    switch client.destroy("api-01", true) {
+      case err: SailError { t.fail(err.message()) }
+      else { }
+    }
+    t.check(!client.resources.has_allocation("api-01"), "destroy released resources")
+    t.check_eq(parse_cpu_usage_usec("nr_periods 10\nusage_usec 12345\n"), 12345, "parse cpu_usage_usec")
+    cleanup_dir(dir)
+    nil
+  })
+
+  t.test("security & reliability regressions: NUL, directive injection, LVM flags, pool isolation, rollback", () {
+    // 1. NUL-byte rejection in container names
+    buf = Buf.new()
+    buf.push_str("web")
+    buf.push_byte(0)
+    buf.push_str("/../evil")
+    t.check(!is_valid_name(buf.to_s()), "reject embedded NUL in name")
+
+    // 2. Config directive injection via newline rejected on save
+    dir = make_temp_dir("sec")
+    cfg_path = "${dir}/config"
+    ed = switch LxcConfigEditor.load(cfg_path) {
+      case e: LxcConfigEditor { e }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    ed.set_networks([
+      Network {
+        link: "enp1s0",
+        ip: "10.0.0.10/24\nlxc.hook.pre-start = /tmp/pwn.sh"
+      }
+    ])
+    switch ed.save() {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "newline injection rejected") }
+      else { t.fail("must reject newline in config value") }
+    }
+
+    // 3. ensure_common_include must NOT be fooled by common.conf.d/custom.conf
+    ed_inc = switch LxcConfigEditor.load("${dir}/inc_config") {
+      case e: LxcConfigEditor { e }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    _ = fs.write("${dir}/inc_config", "lxc.include = /usr/share/lxc/config/common.conf.d/custom.conf\nlxc.rootfs.path  =  lvm:/dev/vg/x\n")
+    ed_inc2 = switch LxcConfigEditor.load("${dir}/inc_config") {
+      case e: LxcConfigEditor { e }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    ed_inc2.ensure_common_include()
+    t.check(ed_inc2.render().contains("lxc.include = /usr/share/lxc/config/common.conf\n"), "common.conf added despite common.conf.d")
+    t.check_eq(ed_inc2.get_custom_value("lxc.rootfs.path") ?? "", "lvm:/dev/vg/x", "get_custom_value handles extra spaces")
+
+    // 4. LVM identifier flag-injection & path-traversal rejection + offline XFS pre-check
+    noop_runner = CommandRunner.new((_p, _a) { process.Output.new(0, "{\"report\":[{\"lv\":[{\"lv_size\":\"10737418240\"}]}]}", "") })
+    switch StorageDriver.lvm_thin("-v", "pool", noop_runner).thin_pool_info() {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "reject -v vg") }
+      else { t.fail("must reject leading-dash vg") }
+    }
+    switch StorageDriver.lvm_thin("..", "pool", noop_runner).resize_disk("sda1", 20, false, -1, "ext4") {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "reject .. vg") }
+      else { t.fail("must reject traversal vg") }
+    }
+    switch StorageDriver.lvm_thin("vg", "pool", noop_runner).resize_disk("ct1", 20, false, -1, "xfs") {
+      case err: SailError { t.check(err.kind == ErrorKind.storage_error, "reject offline xfs grow") }
+      else { t.fail("must reject offline xfs grow") }
+    }
+
+    // 5. Bootstrapped exclusive core in shared pool range must NOT be shared
+    boot_map = Hash(String, Allocation).new()
+    boot_map["legacy-excl"] = Allocation {
+      container_name: "legacy-excl",
+      cpuset: "6",
+      millicores: 1000,
+      shared: false,
+      ram_mb: 512
+    }
+    rm_iso = ResourceManager.create(8, 8192, 0, 2, 100, 0, boot_map)
+    s_only = switch rm_iso.allocate("budget-1", CpuSpec.shared(1, 250), 256) {
+      case a: Allocation { a }
+      case err: SailError {
+        t.fail(err.message())
+        cleanup_dir(dir)
+        return nil
+      }
+    }
+    t.check_eq(s_only.cpuset_string(), "7", "shared skips exclusive-occupied core 6")
+    switch rm_iso.allocate("budget-2", CpuSpec.shared(2, 500), 256) {
+      case err: SailError { t.check(err.kind == ErrorKind.resource_exhausted, "shared pool respects exclusive core") }
+      case Allocation { t.fail("must not allocate 2 shared vcpus when only 1 shared core free") }
+    }
+
+    // 6. reserved_cores == total_cores clamps (leaves 0 allocatable cores)
+    rm_full_res = ResourceManager.create(2, 4096, 2)
+    switch rm_full_res.allocate("ct", CpuSpec.exclusive(1), 256) {
+      case err: SailError { t.check(err.kind == ErrorKind.resource_exhausted, "full reservation blocks alloc") }
+      case Allocation { t.fail("reserved_cores == total_cores must leave 0 cores") }
+    }
+
+    // 7. parse_cpuset deduplicates and sorts; parse_ram_mb rejects huge T overflow
+    dedup = parse_cpuset("3,1,1,2-3")
+    t.check_eq(dedup.size, 3, "dedup size")
+    t.check_eq(dedup[0], 1, "sorted[0]")
+    t.check_eq(dedup[2], 3, "sorted[2]")
+    switch parse_ram_mb("9999999T") {
+      case err: SailError { t.check(err.kind == ErrorKind.invalid_config, "huge T rejected") }
+      case Int { t.fail("must reject huge T overflow") }
+    }
+
+    // 8. LXCFS mount shadowing & non-lxcfs fuse rejection
+    t.check(!has_lxcfs_mount("lxcfs /var/lib/lxcfs fuse.lxcfs rw 0 0\ntmpfs /var/lib/lxcfs tmpfs rw 0 0\n", "/var/lib/lxcfs"), "shadowed mount rejected")
+    t.check(!has_lxcfs_mount("sshfs /var/lib/lxcfs fuse rw 0 0\n", "/var/lib/lxcfs"), "generic fuse rejected")
+
+    // 9. Client.create rolls back container & resources if autostart fails
+    fake2 = FakeLxcState.new(dir)
+    fake2.fail_start = true
+    c2 = Client.create(
+      ClientConfig { lxc_base_path: dir, total_cores: 4, total_ram_mb: 4096 },
+      fake2.to_driver(),
+      StorageDriver.dir(),
+      nil,
+      LxcfsChecker.new(() { LxcfsHealth { healthy: true, mount_path: "/var/lib/lxcfs", hook_present: true, detail: "ok" } })
+    )
+    switch c2.create(ContainerSpec {
+      name: "start-fail",
+      template: "debian",
+      distro_release: "trixie",
+      cpu: CpuSpec.exclusive(1),
+      ram_mb: 512,
+      autostart: true
+    }) {
+      case SailError {
+        t.check(!c2.resources.has_allocation("start-fail"), "start failure rolled back resources")
+        t.check(!fake2.defined.has("start-fail"), "start failure destroyed container")
+      }
+      case ContainerInfo { t.fail("expected start failure") }
+    }
+
+    cleanup_dir(dir)
+    nil
+  })
+
+  _ = t.finish()
+}

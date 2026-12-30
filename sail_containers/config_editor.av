@@ -1,0 +1,286 @@
+// Atomic Hybrid LXC Configuration Editor.
+//
+// Updates managed directives while strictly preserving all unmanaged/custom
+// directives (including multi-valued keys such as lxc.include, lxc.mount.entry,
+// and lxc.hook.*). Writes atomically via temp file + fsync + rename.
+
+import std.fs
+import sail_containers.errors { SailError }
+import sail_containers.lxc_ffi { atomic_write_file }
+import sail_containers.models { Network, NetworkMode }
+
+fn is_managed_key(key: String): Bool {
+  key.starts_with("lxc.net.") ||
+  key.starts_with("lxc.cgroup2.memory.") ||
+  key.starts_with("lxc.cgroup2.cpuset.") ||
+  key.starts_with("lxc.cgroup2.cpu.") ||
+  key.starts_with("lxc.start.auto") ||
+  key.starts_with("lxc.uts.name")
+}
+
+fn parent_dir(path: String): String {
+  if idx = path.last_index_of("/") {
+    if idx <= 0 {
+      return "/"
+    }
+    return path.slice(0, idx)
+  }
+  "."
+}
+
+fn has_forbidden_directive_chars(s: String): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    if b == 0 || b == 10 || b == 13 {
+      return true
+    }
+  }
+  false
+}
+
+fn validate_key_val(key: String, val: String): Void | SailError {
+  if key.size == 0 || has_forbidden_directive_chars(key) || key.contains("=") {
+    return SailError.invalid_config("invalid LXC config key: '${key}'")
+  }
+  if has_forbidden_directive_chars(val) {
+    return SailError.invalid_config("invalid LXC config value for '${key}' (newlines and NUL bytes are forbidden)")
+  }
+}
+
+pub class LxcConfigEditor {
+  pub path: String
+  managed_order: Array(String)
+  managed: Hash(String, String)
+  custom_lines: Array(String)
+
+  pub fn self.load(path: String): LxcConfigEditor | SailError {
+    order: Array(String) = []
+    managed = Hash(String, String).new()
+    custom: Array(String) = []
+
+    switch fs.read(path) {
+      case text: String {
+        for line in text.split("\n") {
+          s = line.strip()
+          if s.size == 0 || s.starts_with("#") {
+            continue
+          }
+          if eq = s.index_of("=") {
+            if eq > 0 {
+              key = s.slice(0, eq).strip()
+              val = s.slice(eq + 1, s.size).strip()
+              if is_managed_key(key) {
+                if !managed.has(key) {
+                  order.push(key)
+                }
+                managed[key] = val
+              } else {
+                custom.push(s)
+              }
+            } else {
+              custom.push(s)
+            }
+          } else {
+            custom.push(s)
+          }
+        }
+      }
+      case err: IoError {
+        // Missing file is allowed (new config), but non-ENOENT failures on existing files must error.
+        switch fs.size(path) {
+          case Int {
+            return SailError.io("failed to read existing config '${path}': ${err.message()}")
+          }
+          case IoError {
+            // File does not exist yet.
+          }
+        }
+      }
+    }
+
+    LxcConfigEditor.new(path, order, managed, custom)
+  }
+
+  fn initialize(self.path, self.managed_order, self.managed, self.custom_lines) {
+  }
+
+  pub fn set(key: String, value: String) {
+    if !self.managed.has(key) {
+      self.managed_order.push(key)
+    }
+    self.managed[key] = value
+  }
+
+  pub fn get(key: String): String? {
+    self.managed[key]
+  }
+
+  pub fn get_custom_value(key: String): String? {
+    for line in self.custom_lines {
+      if eq = line.index_of("=") {
+        if eq > 0 {
+          k = line.slice(0, eq).strip()
+          if k == key {
+            return line.slice(eq + 1, line.size).strip()
+          }
+        }
+      }
+    }
+    nil
+  }
+
+  pub fn has_custom_line(needle: String): Bool {
+    for line in self.custom_lines {
+      if line.contains(needle) {
+        return true
+      }
+    }
+    false
+  }
+
+  pub fn ensure_common_include(include_path: String = "/usr/share/lxc/config/common.conf") {
+    for line in self.custom_lines {
+      if eq = line.index_of("=") {
+        if eq > 0 {
+          k = line.slice(0, eq).strip()
+          v = line.slice(eq + 1, line.size).strip()
+          if k == "lxc.include" && v == include_path {
+            return
+          }
+        }
+      }
+    }
+    self.custom_lines.push("lxc.include = ${include_path}")
+  }
+
+  pub fn clear_prefix(prefix: String) {
+    next_order: Array(String) = []
+    for k in self.managed_order {
+      if k.starts_with(prefix) {
+        self.managed.delete(k)
+      } else {
+        next_order.push(k)
+      }
+    }
+    self.managed_order = next_order
+  }
+
+  pub fn set_networks(networks: Array(Network)) {
+    self.clear_prefix("lxc.net.")
+    idx = 0
+    for net in networks {
+      prefix = "lxc.net.${idx}"
+      switch net.mode {
+        case ipvlan_l3s {
+          self.set("${prefix}.type", "ipvlan")
+          self.set("${prefix}.ipvlan.mode", "l3s")
+          if net.link.size > 0 {
+            self.set("${prefix}.link", net.link)
+          }
+          self.set("${prefix}.flags", "up")
+          self.set("${prefix}.name", net.name)
+          self.set("${prefix}.ipv4.address", net.ip)
+          self.set("${prefix}.ipv4.gateway", if net.gateway.size > 0 { net.gateway } else { "dev" })
+          self.set("${prefix}.l2proxy", if net.l2proxy { "1" } else { "0" })
+        }
+        case veth_routed {
+          self.set("${prefix}.type", "veth")
+          self.set("${prefix}.veth.mode", "router")
+          if net.link.size > 0 {
+            self.set("${prefix}.link", net.link)
+          }
+          self.set("${prefix}.flags", "up")
+          self.set("${prefix}.name", net.name)
+          self.set("${prefix}.ipv4.address", net.ip)
+          if net.gateway.size > 0 {
+            self.set("${prefix}.ipv4.gateway", net.gateway)
+          }
+        }
+      }
+      if net.mtu > 0 {
+        self.set("${prefix}.mtu", net.mtu.to_s())
+      }
+      idx = idx + 1
+    }
+  }
+
+  pub fn parse_networks: Array(Network) {
+    out: Array(Network) = []
+    idx = 0
+    while idx < 64 {
+      prefix = "lxc.net.${idx}"
+      if typ = self.managed["${prefix}.type"] {
+        mode = if typ == "veth" { NetworkMode.veth_routed } else { NetworkMode.ipvlan_l3s }
+        link = self.managed["${prefix}.link"] ?? ""
+        ip = self.managed["${prefix}.ipv4.address"] ?? ""
+        gw = self.managed["${prefix}.ipv4.gateway"] ?? "dev"
+        l2 = (self.managed["${prefix}.l2proxy"] ?? "1") == "1"
+        mtu_val = if m = self.managed["${prefix}.mtu"] { m.to_i() ?? 0 } else { 0 }
+        ifname = self.managed["${prefix}.name"] ?? "eth0"
+        out.push(Network {
+          mode: mode,
+          link: link,
+          ip: ip,
+          gateway: gw,
+          l2proxy: l2,
+          mtu: mtu_val,
+          name: ifname
+        })
+      } else {
+        if idx > 0 {
+          break
+        }
+      }
+      idx = idx + 1
+    }
+    out
+  }
+
+  pub fn render: String {
+    lines: Array(String) = []
+    lines.push("# ==========================================")
+    lines.push("# Managed by Sail Containers Engine")
+    lines.push("# ==========================================")
+    for k in self.managed_order {
+      if v = self.managed[k] {
+        lines.push("${k} = ${v}")
+      }
+    }
+    if self.custom_lines.size > 0 {
+      lines.push("")
+      lines.push("# ==========================================")
+      lines.push("# Custom Directives (Preserved)")
+      lines.push("# ==========================================")
+      for line in self.custom_lines {
+        lines.push(line)
+      }
+    }
+    lines.push("")
+    lines.join("\n")
+  }
+
+  pub fn save: Void | SailError {
+    for k in self.managed_order {
+      if v = self.managed[k] {
+        validate_key_val(k, v)?
+      }
+    }
+    for line in self.custom_lines {
+      if has_forbidden_directive_chars(line) {
+        return SailError.invalid_config("custom LXC config line contains forbidden newline or NUL byte")
+      }
+    }
+    dir = parent_dir(self.path)
+    if !fs.is_dir(dir) {
+      switch fs.make_dir(dir) {
+        case err: IoError {
+          return SailError.io("failed to create config directory '${dir}': ${err.message()}")
+        }
+        else {
+        }
+      }
+    }
+    atomic_write_file(self.path, self.render(), 420)
+  }
+}

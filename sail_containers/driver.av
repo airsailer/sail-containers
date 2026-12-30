@@ -1,0 +1,130 @@
+// Closure-erased LxcDriver handle and native liblxc factory.
+
+import sail_containers.errors { SailError }
+import sail_containers.lxc_ffi {
+  ffi_clone,
+  ffi_create_download,
+  ffi_destroy,
+  ffi_exec,
+  ffi_get_cgroup_item,
+  ffi_init_pid,
+  ffi_is_defined,
+  ffi_is_running,
+  ffi_list_defined,
+  ffi_reboot,
+  ffi_set_cgroup_item,
+  ffi_shutdown,
+  ffi_start,
+  ffi_state,
+  ffi_stop,
+  liblxc_available,
+  liblxc_version
+}
+
+pub class LxcDriver {
+  available_fn: fn(): Bool
+  version_fn: fn(): String
+  is_defined_fn: fn(String): Bool
+  is_running_fn: fn(String): Bool
+  state_fn: fn(String): String
+  init_pid_fn: fn(String): Int
+  create_download_fn: fn(String, String, String, String, String, String, String, String, Int): Void | SailError
+  clone_container_fn: fn(String, String, String, Int, Bool): Void | SailError
+  start_fn: fn(String): Void | SailError
+  stop_fn: fn(String): Void | SailError
+  shutdown_fn: fn(String, Int): Void | SailError
+  reboot_fn: fn(String, Int): Void | SailError
+  destroy_fn: fn(String, Bool): Void | SailError
+  get_cgroup_item_fn: fn(String, String): String | SailError
+  set_cgroup_item_fn: fn(String, String, String): Void | SailError
+  list_defined_fn: fn(): Array(String) | SailError
+  exec_fn: fn(String, String, Array(String)): Int | SailError
+
+  pub fn initialize(
+    self.available_fn,
+    self.version_fn,
+    self.is_defined_fn,
+    self.is_running_fn,
+    self.state_fn,
+    self.init_pid_fn,
+    self.create_download_fn,
+    self.clone_container_fn,
+    self.start_fn,
+    self.stop_fn,
+    self.shutdown_fn,
+    self.reboot_fn,
+    self.destroy_fn,
+    self.get_cgroup_item_fn,
+    self.set_cgroup_item_fn,
+    self.list_defined_fn,
+    self.exec_fn
+  ) {
+  }
+
+  pub fn available: Bool { self.available_fn() }
+  pub fn version: String { self.version_fn() }
+  pub fn is_defined(name: String): Bool { self.is_defined_fn(name) }
+  pub fn is_running(name: String): Bool { self.is_running_fn(name) }
+  pub fn state(name: String): String { self.state_fn(name) }
+  pub fn init_pid(name: String): Int { self.init_pid_fn(name) }
+
+  pub fn create_download(
+    name: String,
+    dist: String,
+    distro_release: String,
+    arch: String,
+    bdevtype: String,
+    vg: String,
+    thinpool: String,
+    fstype: String,
+    fssize_bytes: Int
+  ): Void | SailError {
+    self.create_download_fn(name, dist, distro_release, arch, bdevtype, vg, thinpool, fstype, fssize_bytes)
+  }
+
+  pub fn clone_container(
+    source_name: String,
+    dest_name: String,
+    bdevtype: String,
+    newsize_bytes: Int,
+    snapshot: Bool
+  ): Void | SailError {
+    self.clone_container_fn(source_name, dest_name, bdevtype, newsize_bytes, snapshot)
+  }
+
+  pub fn start(name: String): Void | SailError { self.start_fn(name) }
+  pub fn stop(name: String): Void | SailError { self.stop_fn(name) }
+  pub fn shutdown(name: String, timeout_sec: Int): Void | SailError { self.shutdown_fn(name, timeout_sec) }
+  pub fn reboot(name: String, timeout_sec: Int): Void | SailError { self.reboot_fn(name, timeout_sec) }
+  pub fn destroy(name: String, with_snapshots: Bool): Void | SailError { self.destroy_fn(name, with_snapshots) }
+  pub fn get_cgroup_item(name: String, subsys: String): String | SailError { self.get_cgroup_item_fn(name, subsys) }
+  pub fn set_cgroup_item(name: String, subsys: String, value: String): Void | SailError { self.set_cgroup_item_fn(name, subsys, value) }
+  pub fn list_defined: Array(String) | SailError { self.list_defined_fn() }
+  pub fn exec(name: String, program: String, args: Array(String)): Int | SailError { self.exec_fn(name, program, args) }
+
+  pub fn self.liblxc(lxc_base_path: String = "/var/lib/lxc"): LxcDriver {
+    LxcDriver.new(
+      () { liblxc_available() },
+      () { liblxc_version() },
+      (name) { ffi_is_defined(name, lxc_base_path) },
+      (name) { ffi_is_running(name, lxc_base_path) },
+      (name) { ffi_state(name, lxc_base_path) },
+      (name) { ffi_init_pid(name, lxc_base_path) },
+      (name, dist, rel, arch, bdev, vg, tp, fstype, sz) {
+        ffi_create_download(name, lxc_base_path, dist, rel, arch, bdev, vg, tp, fstype, sz)
+      },
+      (src, dst, bdev, sz, snap) {
+        ffi_clone(src, dst, lxc_base_path, bdev, sz, snap)
+      },
+      (name) { ffi_start(name, lxc_base_path) },
+      (name) { ffi_stop(name, lxc_base_path) },
+      (name, t) { ffi_shutdown(name, lxc_base_path, t) },
+      (name, t) { ffi_reboot(name, lxc_base_path, t) },
+      (name, snap) { ffi_destroy(name, lxc_base_path, snap) },
+      (name, sub) { ffi_get_cgroup_item(name, lxc_base_path, sub) },
+      (name, sub, val) { ffi_set_cgroup_item(name, lxc_base_path, sub, val) },
+      () { ffi_list_defined(lxc_base_path) },
+      (name, prog, args) { ffi_exec(name, lxc_base_path, prog, args) }
+    )
+  }
+}

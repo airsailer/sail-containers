@@ -1,0 +1,331 @@
+// Storage drivers (dir and LVM thin-pool) using shell-free argv execution
+// and native EXT4_IOC_RESIZE_FS online expansion.
+
+import std.json
+import std.process
+import sail_containers.errors { SailError }
+import sail_containers.lxc_ffi { ext4_online_resize }
+import sail_containers.models { StorageMode, ThinPoolInfo }
+
+pub class CommandRunner {
+  run_fn: fn(String, Array(String)): process.Output | SailError
+
+  pub fn initialize(self.run_fn) {
+  }
+
+  pub fn run(program: String, args: Array(String)): process.Output | SailError {
+    self.run_fn(program, args)
+  }
+
+  pub fn self.system: CommandRunner {
+    CommandRunner.new((program, args) {
+      switch process.output(program, args) {
+        case out: process.Output { out }
+        case err: ProcessError {
+          SailError.storage("failed to execute '${program}': ${err.message()}")
+        }
+      }
+    })
+  }
+}
+
+pub class StorageDriver {
+  pub storage_mode: StorageMode
+  pub bdev: String
+  pub vg: String
+  pub thinpool: String
+  thin_pool_info_fn: fn(): ThinPoolInfo? | SailError
+  lv_size_bytes_fn: fn(String): Int | SailError
+  resize_disk_fn: fn(String, Int, Bool, Int, String): Void | SailError
+
+  pub fn initialize(
+    self.storage_mode,
+    self.bdev,
+    self.vg,
+    self.thinpool,
+    self.thin_pool_info_fn,
+    self.lv_size_bytes_fn,
+    self.resize_disk_fn
+  ) {
+  }
+
+  pub fn mode: StorageMode {
+    self.storage_mode
+  }
+
+  pub fn bdev_type: String {
+    self.bdev
+  }
+
+  pub fn vg_name: String {
+    self.vg
+  }
+
+  pub fn thinpool_name: String {
+    self.thinpool
+  }
+
+  pub fn thin_pool_info: ThinPoolInfo? | SailError {
+    self.thin_pool_info_fn()
+  }
+
+  pub fn lv_size_bytes(container_name: String): Int | SailError {
+    self.lv_size_bytes_fn(container_name)
+  }
+
+  pub fn resize_disk(
+    container_name: String,
+    new_size_gb: Int,
+    running: Bool,
+    init_pid: Int,
+    fstype: String
+  ): Void | SailError {
+    self.resize_disk_fn(container_name, new_size_gb, running, init_pid, fstype)
+  }
+
+  pub fn self.dir: StorageDriver {
+    StorageDriver.new(
+      StorageMode.dir,
+      "dir",
+      "",
+      "",
+      () { nil },
+      (_name) { 0 },
+      (_name, _gb, _running, _pid, _fs) {
+        SailError.storage("disk resize is not supported on 'dir' storage backend")
+      }
+    )
+  }
+
+  pub fn self.lvm_thin(
+    vg: String,
+    thinpool: String,
+    runner: CommandRunner? = nil,
+    online_ext4_fn: (fn(Int, String): Void | SailError)? = nil
+  ): StorageDriver {
+    r = runner ?? CommandRunner.system()
+    ext4_fn = online_ext4_fn ?? (pid, dev) { ext4_online_resize(pid, dev) }
+    StorageDriver.new(
+      StorageMode.lvm_thin,
+      "lvm",
+      vg,
+      thinpool,
+      () { lvm_thin_pool_info(r, vg, thinpool) },
+      (name) { lvm_lv_size_bytes(r, vg, name) },
+      (name, new_gb, running, init_pid, fstype) {
+        lvm_resize_disk(r, ext4_fn, vg, name, new_gb, running, init_pid, fstype)
+      }
+    )
+  }
+}
+
+pub fn is_valid_lvm_ident(name: String): Bool {
+  bs = name.bytes
+  if bs.size == 0 || bs.size > 128 {
+    return false
+  }
+  first = bs[0]
+  if first == 45 || first == 46 {
+    return false
+  }
+  if name.contains("..") {
+    return false
+  }
+  for i in 0..bs.size {
+    b = bs[i]
+    ok = (b >= 97 && b <= 122) ||
+    (b >= 65 && b <= 90) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || b == 95 || b == 46 || b == 43
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn lvm_thin_pool_info(runner: CommandRunner, vg: String, thinpool: String): ThinPoolInfo? | SailError {
+  if !is_valid_lvm_ident(vg) || !is_valid_lvm_ident(thinpool) {
+    return SailError.invalid_config("invalid LVM vg or thinpool identifier: '${vg}/${thinpool}'")
+  }
+  target = "${vg}/${thinpool}"
+  out = runner.run("lvs", [
+    "--reportformat", "json",
+    "--units", "b",
+    "--nosuffix",
+    "-o", "lv_name,vg_name,lv_size,data_percent,metadata_percent",
+    "--",
+    target
+  ])?
+  if out.status != 0 {
+    return SailError.storage("lvs failed for '${target}': ${out.stderr.strip()}")
+  }
+  parse_thin_pool_json(out.stdout, vg, thinpool)
+}
+
+fn lvm_lv_size_bytes(runner: CommandRunner, vg: String, container_name: String): Int | SailError {
+  if !is_valid_lvm_ident(vg) || !is_valid_lvm_ident(container_name) {
+    return SailError.invalid_config("invalid LVM vg or LV identifier: '${vg}/${container_name}'")
+  }
+  target = "${vg}/${container_name}"
+  out = runner.run("lvs", [
+    "--reportformat", "json",
+    "--units", "b",
+    "--nosuffix",
+    "-o", "lv_size",
+    "--",
+    target
+  ])?
+  if out.status != 0 {
+    return SailError.storage("lvs failed for '${target}': ${out.stderr.strip()}")
+  }
+  parse_lv_size_json(out.stdout)
+}
+
+fn lvm_resize_disk(
+  runner: CommandRunner,
+  ext4_fn: fn(Int, String): Void | SailError,
+  vg: String,
+  container_name: String,
+  new_size_gb: Int,
+  running: Bool,
+  init_pid: Int,
+  fstype: String
+): Void | SailError {
+  if !is_valid_lvm_ident(vg) || !is_valid_lvm_ident(container_name) {
+    return SailError.invalid_config("invalid LVM vg or LV identifier: '${vg}/${container_name}'")
+  }
+  if new_size_gb <= 0 || new_size_gb > 1048576 {
+    return SailError.invalid_config("new disk size must be between 1 and 1048576 GiB")
+  }
+  if fstype != "ext4" && fstype != "xfs" {
+    return SailError.invalid_config("unsupported filesystem type '${fstype}' (expected ext4 or xfs)")
+  }
+  new_bytes = new_size_gb * 1024 * 1024 * 1024
+  cur_bytes = lvm_lv_size_bytes(runner, vg, container_name)?
+  if new_bytes == cur_bytes {
+    return
+  }
+
+  dev = "/dev/${vg}/${container_name}"
+  size_arg = "${new_size_gb}G"
+
+  if new_bytes < cur_bytes {
+    if running {
+      return SailError.storage(
+        "cannot shrink disk for running container '${container_name}'; stop the container first"
+      )
+    }
+    if fstype != "ext4" {
+      return SailError.storage("shrinking is only supported for ext4 filesystems (got '${fstype}')")
+    }
+    ck = runner.run("e2fsck", ["-f", "-p", "--", dev])?
+    if ck.status < 0 || ck.status > 1 {
+      return SailError.storage("e2fsck failed on '${dev}': ${ck.stderr.strip()}")
+    }
+    r2 = runner.run("resize2fs", ["--", dev, size_arg])?
+    if r2.status != 0 {
+      return SailError.storage("resize2fs shrink failed on '${dev}': ${r2.stderr.strip()}")
+    }
+    lv = runner.run("lvreduce", ["-f", "-L", size_arg, "--", dev])?
+    if lv.status != 0 {
+      return SailError.storage("lvreduce failed on '${dev}': ${lv.stderr.strip()}")
+    }
+    return
+  }
+
+  // Pre-validate before mutating the LV.
+  if running && init_pid <= 1 {
+    return SailError.storage("container '${container_name}' is running but init_pid is invalid")
+  }
+  if !running && fstype == "xfs" {
+    return SailError.storage("offline XFS grow is not supported; start '${container_name}' first")
+  }
+
+  ext = runner.run("lvextend", ["-L", size_arg, "--", dev])?
+  if ext.status != 0 {
+    return SailError.storage("lvextend failed on '${dev}': ${ext.stderr.strip()}")
+  }
+
+  if running {
+    if fstype == "xfs" {
+      xg = runner.run("nsenter", ["-t", init_pid.to_s(), "-m", "xfs_growfs", "/"])?
+      if xg.status != 0 {
+        return SailError.storage("xfs_growfs failed for '${container_name}': ${xg.stderr.strip()}")
+      }
+      return
+    }
+    return ext4_fn(init_pid, dev)
+  }
+
+  ck = runner.run("e2fsck", ["-f", "-p", "--", dev])?
+  if ck.status < 0 || ck.status > 1 {
+    return SailError.storage("e2fsck failed on '${dev}': ${ck.stderr.strip()}")
+  }
+  r2 = runner.run("resize2fs", ["--", dev])?
+  if r2.status != 0 {
+    return SailError.storage("resize2fs failed on '${dev}': ${r2.stderr.strip()}")
+  }
+}
+
+pub fn parse_thin_pool_json(raw_json: String, vg: String, pool: String): ThinPoolInfo | SailError {
+  val = switch json.Json.parse(raw_json) {
+    case v: json.Json { v }
+    case err: json.JsonError {
+      return SailError.storage("failed to parse lvs JSON: ${err.message}")
+    }
+  }
+  rep_arr = if r = val.get("report") { r } else {
+    return SailError.storage("lvs JSON missing 'report' array")
+  }
+  rep0 = if r0 = rep_arr.at(0) { r0 } else {
+    return SailError.storage("lvs JSON report is empty")
+  }
+  lv_arr = if l = rep0.get("lv") { l } else {
+    return SailError.storage("lvs JSON missing 'lv' array")
+  }
+  row = if r0 = lv_arr.at(0) { r0 } else {
+    return SailError.storage("thin pool '${vg}/${pool}' not found in lvs output")
+  }
+  size_str = row.str("lv_size") ?? "0"
+  data_str = row.str("data_percent") ?? "0"
+  meta_str = row.str("metadata_percent") ?? "0"
+
+  size_b = size_str.strip().to_i() ?? 0
+  data_p = data_str.strip().to_f() ?? 0.0
+  meta_p = meta_str.strip().to_f() ?? 0.0
+
+  ThinPoolInfo {
+    vg: vg,
+    pool: pool,
+    size_bytes: size_b,
+    data_percent: data_p,
+    metadata_percent: meta_p
+  }
+}
+
+pub fn parse_lv_size_json(raw_json: String): Int | SailError {
+  val = switch json.Json.parse(raw_json) {
+    case v: json.Json { v }
+    case err: json.JsonError {
+      return SailError.storage("failed to parse lvs JSON: ${err.message}")
+    }
+  }
+  rep_arr = if r = val.get("report") { r } else {
+    return SailError.storage("lvs JSON missing 'report' array")
+  }
+  rep0 = if r0 = rep_arr.at(0) { r0 } else {
+    return SailError.storage("lvs JSON report is empty")
+  }
+  lv_arr = if l = rep0.get("lv") { l } else {
+    return SailError.storage("lvs JSON missing 'lv' array")
+  }
+  row = if r0 = lv_arr.at(0) { r0 } else {
+    return SailError.storage("LV not found in lvs output")
+  }
+  size_str = row.str("lv_size") ?? ""
+  if size_b = size_str.strip().to_i() {
+    return size_b
+  }
+  SailError.storage("invalid lv_size value: '${size_str}'")
+}

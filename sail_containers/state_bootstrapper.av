@@ -1,0 +1,71 @@
+// Bootstraps existing container resource allocations from /var/lib/lxc/*/config.
+// Filesystem configs are the single source of truth to prevent split-brain state.
+
+import std.fs
+import sail_containers.config_editor { LxcConfigEditor }
+import sail_containers.errors { SailError }
+import sail_containers.models { parse_ram_mb }
+import sail_containers.resource_manager { Allocation, parse_cpu_max_millicores, parse_cpuset }
+
+pub fn bootstrap_allocations(lxc_base_path: String): Hash(String, Allocation) {
+  allocs = Hash(String, Allocation).new()
+  entries = switch fs.list(lxc_base_path) {
+    case xs: Array(String) { xs }
+    case IoError { return allocs }
+  }
+  for name in entries {
+    cfg_path = "${lxc_base_path}/${name}/config"
+    switch fs.read(cfg_path) {
+      case IoError { continue }
+      case String { }
+    }
+    editor = switch LxcConfigEditor.load(cfg_path) {
+      case ed: LxcConfigEditor { ed }
+      case SailError { continue }
+    }
+
+    empty_cores: Array(Int) = []
+    cores = if raw_cpu = editor.get("lxc.cgroup2.cpuset.cpus") {
+      parse_cpuset(raw_cpu)
+    } else {
+      empty_cores
+    }
+
+    cpu_max_m = if raw_max = editor.get("lxc.cgroup2.cpu.max") {
+      parse_cpu_max_millicores(raw_max)
+    } else {
+      nil
+    }
+
+    shared = if _ = cpu_max_m { true } else { false }
+    millicores = if m = cpu_max_m {
+      m
+    } else {
+      cores.size * 1000
+    }
+
+    ram_mb = if raw_ram = editor.get("lxc.cgroup2.memory.max") {
+      switch parse_ram_mb(raw_ram) {
+        case n: Int { n }
+        case SailError { 0 }
+      }
+    } else {
+      0
+    }
+
+    if cores.size > 0 || ram_mb > 0 {
+      parts: Array(String) = []
+      for cid in cores {
+        parts.push(cid.to_s())
+      }
+      allocs[name] = Allocation {
+        container_name: name,
+        cpuset: parts.join(","),
+        millicores: millicores,
+        shared: shared,
+        ram_mb: ram_mb
+      }
+    }
+  }
+  allocs
+}
