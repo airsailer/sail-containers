@@ -61,6 +61,8 @@ jobs:
           sudo vgcreate vg "$LOOP"
           sudo lvcreate -n airsailer -l 100%FREE --type thin-pool --chunksize 256k -Zn vg
           sudo lvchange --discards passdown vg/airsailer || true
+          sudo mkdir -p /etc/lxc
+          printf 'lxc.bdev.lvm.vg = vg\nlxc.bdev.lvm.thin_pool = airsailer\n' | sudo tee /etc/lxc/lxc.conf >/dev/null
 
       - name: Run Live E2E Suite with Coverage & JUnit
         run: |

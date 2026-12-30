@@ -146,6 +146,7 @@ fn main {
       name: clone_name,
       template: ct_name,
       local_template: true,
+      snapshot_clone: true,
       cpu: CpuSpec.shared(1, 250),
       ram_mb: 256,
       disk_gb: 6,
